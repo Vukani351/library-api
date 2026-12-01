@@ -6,6 +6,7 @@ import { AppService } from './app.service';
 import { BookModule } from './book/book.module';
 import { LibraryModule } from './library/library.module';
 import { UserModule } from './user/user.module';
+import { NoteModule } from './note/note.module';
 import { MulterModule } from '@nestjs/platform-express';
 
 @Module({
@@ -84,6 +85,7 @@ import { MulterModule } from '@nestjs/platform-express';
     BookModule,
     LibraryModule,
     UserModule,
+    NoteModule,
   ],
   controllers: [AppController],
   providers: [AppService],

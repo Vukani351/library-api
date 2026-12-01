@@ -22,7 +22,7 @@ export class CloudinaryService {
 
       const result = await cloudinary.v2.uploader.upload(dataURI, {
         resource_type: "auto",
-        public_id: `user_${Date.now()}`, // Generate unique ID
+        public_id: `user_${Date.now()}`,
         folder: `${imageFile}`,
       });
       
