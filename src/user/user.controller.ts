@@ -7,7 +7,6 @@ import {
   HttpStatus,
   UseGuards,
   Param,
-  BadRequestException,
   UploadedFile,
   UseInterceptors,
 } from '@nestjs/common';
@@ -16,35 +15,50 @@ import { User } from '../models/user.model';
 import { AuthGuard } from '../auth/auth.guard';
 import { ImageFactory } from 'src/cloudinary/image.factory';
 import { FileInterceptor } from '@nestjs/platform-express';
-
-type LoginCredentials = {
-  email: string;
-  password: string;
-};
+import { SupabaseAuthService } from 'src/auth/supabase-auth.service';
+import {
+  ForgotPasswordDto,
+  LoginUserDto,
+  RegisterUserDto,
+  ResetPasswordDto,
+} from '../dto/UserDto';
 
 @Controller('user')
 export class UserController {
   constructor(
     private readonly userService: UserService,
     private readonly imageFactory: ImageFactory,
+    private readonly authService: SupabaseAuthService,
   ) {}
 
   @HttpCode(HttpStatus.OK)
   @Post('register')
-  SignUp(@Body() user: Partial<any>) {
-    return this.userService.register(user);
+  register(@Body() body: RegisterUserDto) {
+    return this.authService.register(body.email, body.password, body.name);
+  }
+
+  @HttpCode(HttpStatus.OK)
+  @Post('login')
+  login(@Body() body: LoginUserDto) {
+    return this.authService.login(body.email, body.password);
+  }
+
+  @HttpCode(HttpStatus.OK)
+  @Post('forgot-password')
+  forgotPassword(@Body() body: ForgotPasswordDto) {
+    return this.authService.forgotPassword(body.email, body.redirectTo);
+  }
+
+  @HttpCode(HttpStatus.OK)
+  @Post('reset-password')
+  resetPassword(@Body() body: ResetPasswordDto) {
+    return this.authService.resetPassword(body.accessToken, body.newPassword);
   }
 
   @UseGuards(AuthGuard)
   @Get(':id')
   getProfile(@Param('id') id: number) {
     return this.userService.getProfile(id);
-  }
-
-  @HttpCode(HttpStatus.OK)
-  @Post('login')
-  SignIn(@Body() { email, password }: Partial<LoginCredentials>) {
-    return this.userService.login(email!, password!);
   }
 
   @UseGuards(AuthGuard)

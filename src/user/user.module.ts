@@ -9,10 +9,12 @@ import { JwtModule } from '@nestjs/jwt';
 import { jwtConstants } from 'src/constants/jwtConstants';
 import { CloudinaryService } from 'src/cloudinary/cloudinary.service';
 import { ImageFactory } from '../cloudinary/image.factory';
+import { SupabaseAuthModule } from '../auth/supabase-auth.module';
 
 @Module({
   imports: [
     SequelizeModule.forFeature([User, Library, Wishlist]),
+    SupabaseAuthModule,
     JwtModule.register({
       secret: jwtConstants.secret,
     }), 
