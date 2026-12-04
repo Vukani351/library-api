@@ -38,6 +38,29 @@ CREATE TABLE IF NOT EXISTS public.profile (
   updatedat TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE OR REPLACE FUNCTION public.sync_profile_from_auth_user()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  INSERT INTO public.profile (id, name, email)
+  VALUES (NEW.id, NEW.raw_user_meta_data ->> 'name', NEW.email)
+  ON CONFLICT (id) DO UPDATE
+  SET
+    name = COALESCE(EXCLUDED.name, public.profile.name),
+    email = EXCLUDED.email;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_sync_profile_from_auth_user ON auth.users;
+CREATE TRIGGER trg_sync_profile_from_auth_user
+AFTER INSERT OR UPDATE OF email, raw_user_meta_data ON auth.users
+FOR EACH ROW EXECUTE FUNCTION public.sync_profile_from_auth_user();
+
 DROP TRIGGER IF EXISTS trg_profile_updated_at ON public.profile;
 CREATE TRIGGER trg_profile_updated_at
 BEFORE UPDATE ON public.profile
