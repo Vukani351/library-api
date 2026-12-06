@@ -5,7 +5,6 @@ import {
   DataType,
   ForeignKey,
   BelongsTo,
-  HasMany,
 } from 'sequelize-typescript';
 import { Book } from './book.model';
 import { Library } from './library.model';
@@ -94,9 +93,4 @@ export class LibraryBook extends Model<LibraryBook> {
   @BelongsTo(() => User, 'borrower_id')
   declare borrower?: User;
 
-  @HasMany(() => require('./book-access.model').BookRequest)
-  declare book_requests?: any[];
-
-  @HasMany(() => require('./book-handover.model').BookHandover)
-  declare book_handovers?: any[];
 }

@@ -1,5 +1,16 @@
 import { Type } from 'class-transformer';
-import { ValidateNested, IsArray, ArrayNotEmpty, IsString, IsNotEmpty, IsInt, IsOptional, IsEnum, IsDateString } from 'class-validator';
+import {
+  Allow,
+  ValidateNested,
+  IsArray,
+  ArrayNotEmpty,
+  IsString,
+  IsNotEmpty,
+  IsInt,
+  IsOptional,
+  IsDateString,
+  IsBoolean,
+} from 'class-validator';
 
 export class CreateBookInputDto {
   @IsString()
@@ -10,11 +21,9 @@ export class CreateBookInputDto {
   @IsNotEmpty({ message: 'Author is required.' })
   author!: string;
 
-  // owner_id and library_id are now derived from request context (JWT and URL params)
-  // These fields are accepted but ignored for security reasons
-  @IsInt()
-  @IsOptional()
-  owner_id?: number;
+  // owner_id and library_id are set by the controller from request context.
+  @Allow()
+  owner_id?: string | number;
 
   @IsInt()
   @IsOptional()
@@ -41,9 +50,9 @@ export class CreateBookInputDto {
   @IsOptional()
   return_by_date?: string;
 
-  @IsString()
+  @IsBoolean()
   @IsOptional()
-  is_private?: string;
+  is_private?: boolean;
 }
 
 // 2. DTO representing the *entire* request wrapper.

@@ -1,73 +1,187 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
-  NotFoundException,
   InternalServerErrorException,
+  NotFoundException,
 } from '@nestjs/common';
-import { InjectModel } from '@nestjs/sequelize';
-import { InjectConnection } from '@nestjs/sequelize';
-import { Book } from '../models/book.model';
-import { LibraryBook } from '../models/library-book.model';
-import { jwtConstants } from 'src/constants/jwtConstants';
-import { BookRequest } from 'src/models/book-access.model';
-import { JwtService } from '@nestjs/jwt';
-import { LibraryAccess } from 'src/models/library-access.model';
-import { Library } from 'src/models/library.model';
-import { User } from 'src/models/user.model';
-import { BookHandover } from 'src/models/book-handover.model';
-import { Error, Op, Sequelize } from 'sequelize';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import { SupabaseAuthService } from 'src/auth/supabase-auth.service';
 import {
   CreateWishlistBookDto,
   CreateWishlistDto,
 } from 'src/dto/CreateWishlistDto';
 import { UpdateWishlistDto } from 'src/dto/UpdateWishlistDto';
-import { Wishlist } from 'src/models/wishlist.model';
-import { WishlistBook } from 'src/models/wishlist-book.model';
+import type {
+  BookRow,
+  WishlistBookRow,
+  WishlistRow,
+} from 'src/database/supabase.types';
+import type { Database } from 'src/database/supabase.types';
+import type { CreateBookInputDto } from 'src/dto/CreateBookInputDto';
 
 type HandoverStatus = 'pending' | 'approved' | 'rejected';
-
-type WishlistBookWithBook = {
-  id: number;
-  wishlist_id: number;
-  book_id: number;
-  category: string | null;
-  book: Book;
+type HandoverType = 'return' | 'borrow';
+type WishlistBookWithBook = WishlistBookRow & { book: BookRow };
+type WishlistWithBooks = WishlistRow & {
+  wishlist_books: WishlistBookWithBook[];
 };
-
-type WishlistWithBooks = Pick<
-  Wishlist,
-  'id' | 'user_id' | 'name' | 'description' | 'accessibility' | 'status'
-> & { wishlist_books: WishlistBookWithBook[] };
+type BookCreateData = {
+  title: string;
+  author: string;
+  isbn?: string | null;
+  thumbnail?: string | null;
+  description?: string | null;
+  library_id: number;
+  owner_id: string;
+  status?: string;
+  is_private?: boolean;
+  borrower_id?: string | null;
+  borrowed_at?: string | Date | null;
+  return_by_date?: string | Date | null;
+};
+export type BookUpdateData = Partial<
+  Pick<
+    BookRow,
+    | 'title'
+    | 'author'
+    | 'isbn'
+    | 'thumbnail'
+    | 'description'
+    | 'status'
+    | 'borrower_id'
+    | 'is_private'
+    | 'borrowed_at'
+    | 'return_by_date'
+  >
+>;
 
 @Injectable()
 export class BookService {
-  constructor(
-    @InjectModel(Book) private bookModel: typeof Book,
-    @InjectModel(LibraryBook) private libraryBookModel: typeof LibraryBook,
-    @InjectModel(BookRequest)
-    private bookRequestModel: typeof BookRequest,
-    @InjectModel(LibraryAccess)
-    private libraryAccessModel: typeof LibraryAccess,
-    @InjectModel(Library)
-    private libraryModel: typeof Library,
-    @InjectModel(User)
-    private userModel: typeof User,
-    @InjectModel(BookHandover)
-    private bookHandoverModel: typeof BookHandover,
-    @InjectModel(Wishlist)
-    private wishlistModel: typeof Wishlist,
-    @InjectModel(WishlistBook)
-    private wishlistBookModel: typeof WishlistBook,
-    @InjectConnection()
-    private readonly sequelize: Sequelize,
-    private readonly jwtService: JwtService,
-  ) {}
+  constructor(private readonly supabaseAuthService: SupabaseAuthService) {}
+
+  private client(accessToken: string): SupabaseClient<Database> {
+    return this.supabaseAuthService.createAuthenticatedClient(accessToken);
+  }
+
+  private timestamp(value?: string | Date | null): string | null {
+    if (value instanceof Date) {
+      return value.toISOString();
+    }
+    return value ?? null;
+  }
+
+  private throwDatabaseError(
+    error: { code?: string; message: string },
+    context: string,
+  ): never {
+    if (error.code === '23505') {
+      throw new ConflictException(error.message);
+    }
+
+    if (error.code === '23503') {
+      throw new BadRequestException(error.message);
+    }
+
+    throw new InternalServerErrorException(`${context}: ${error.message}`);
+  }
+
+  private async getBook(client: SupabaseClient<Database>, bookId: number) {
+    const { data: book, error } = await client
+      .from('book')
+      .select('*')
+      .eq('id', bookId)
+      .maybeSingle();
+
+    if (error) {
+      this.throwDatabaseError(error, 'Failed to retrieve book');
+    }
+    if (!book) {
+      throw new NotFoundException(`Book with id ${bookId} not found`);
+    }
+    return book;
+  }
+
+  private async getOwnedWishlist(
+    client: SupabaseClient<Database>,
+    wishlistId: number,
+    userId: string,
+  ) {
+    const { data: wishlist, error } = await client
+      .from('wishlist')
+      .select('*')
+      .eq('id', wishlistId)
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (error) {
+      this.throwDatabaseError(error, 'Failed to retrieve wishlist');
+    }
+    if (!wishlist) {
+      throw new NotFoundException('Wishlist not found');
+    }
+    return wishlist;
+  }
+
+  private async addWishlistBooks(
+    client: SupabaseClient<Database>,
+    wishlists: WishlistRow[],
+  ): Promise<WishlistWithBooks[]> {
+    if (wishlists.length === 0) {
+      return [];
+    }
+
+    const wishlistIds = wishlists.map(({ id }) => id);
+    const { data: items, error: itemError } = await client
+      .from('wishlist_book')
+      .select('*')
+      .in('wishlist_id', wishlistIds);
+
+    if (itemError) {
+      this.throwDatabaseError(itemError, 'Failed to retrieve wishlist books');
+    }
+
+    const bookIds = [...new Set((items ?? []).map(({ book_id }) => book_id))];
+    const { data: books, error: bookError } = bookIds.length
+      ? await client.from('book').select('*').in('id', bookIds)
+      : { data: [], error: null };
+
+    if (bookError) {
+      this.throwDatabaseError(bookError, 'Failed to retrieve wishlist books');
+    }
+
+    const booksById = new Map<number, BookRow>();
+    for (const book of books ?? []) {
+      booksById.set(book.id, book);
+    }
+    const itemsByWishlistId = new Map<number, WishlistBookWithBook[]>();
+
+    for (const item of items ?? []) {
+      const book = booksById.get(item.book_id);
+      if (!book) {
+        throw new NotFoundException(
+          'A book associated with this wishlist was not found',
+        );
+      }
+
+      const wishlistItems = itemsByWishlistId.get(item.wishlist_id) ?? [];
+      wishlistItems.push({ ...item, book });
+      itemsByWishlistId.set(item.wishlist_id, wishlistItems);
+    }
+
+    return wishlists.map((wishlist) => ({
+      ...wishlist,
+      wishlist_books: itemsByWishlistId.get(wishlist.id) ?? [],
+    }));
+  }
 
   async createWishlist(
-    userId: number,
+    userId: string,
     wishlistData: CreateWishlistDto,
-  ): Promise<{ wishlist: Wishlist; wishlist_book: WishlistBook[] }> {
+    accessToken: string,
+  ) {
+    const client = this.client(accessToken);
     const wishlistBooks = wishlistData.wishlist_book ?? [];
     const bookIds = wishlistBooks.map(({ book_id }) => book_id);
 
@@ -77,801 +191,820 @@ export class BookService {
       );
     }
 
-    return this.sequelize.transaction(async (transaction) => {
-      if (bookIds.length > 0) {
-        const books = await this.bookModel.findAll({
-          where: { id: { [Op.in]: bookIds } },
-          attributes: ['id'],
-          transaction,
-        });
+    if (bookIds.length > 0) {
+      const { data: books, error } = await client
+        .from('book')
+        .select('id')
+        .in('id', bookIds);
 
-        if (books.length !== bookIds.length) {
-          throw new NotFoundException('One or more books were not found');
-        }
+      if (error) {
+        this.throwDatabaseError(error, 'Failed to validate wishlist books');
       }
+      if ((books ?? []).length !== bookIds.length) {
+        throw new NotFoundException('One or more books were not found');
+      }
+    }
 
-      const wishlist = await this.wishlistModel.create(
-        {
-          user_id: userId,
-          name: wishlistData.name,
-          description: wishlistData.description,
-          accessibility: wishlistData.accessibility ?? false,
-        } as Wishlist,
-        { transaction },
-      );
+    const { data: wishlist, error: wishlistError } = await client
+      .from('wishlist')
+      .insert({
+        user_id: userId,
+        name: wishlistData.name,
+        description: wishlistData.description,
+        accessibility: wishlistData.accessibility ?? false,
+      })
+      .select()
+      .single();
 
-      const createdWishlistBooks = wishlistBooks.length
-        ? await this.wishlistBookModel.bulkCreate(
+    if (wishlistError) {
+      this.throwDatabaseError(wishlistError, 'Failed to create wishlist');
+    }
+
+    const { data: createdBooks, error: booksError } = wishlistBooks.length
+      ? await client
+          .from('wishlist_book')
+          .insert(
             wishlistBooks.map(({ book_id, category }) => ({
               wishlist_id: wishlist.id,
               book_id,
               category,
-            })) as WishlistBook[],
-            { transaction },
+            })),
           )
-        : [];
+          .select()
+      : { data: [], error: null };
 
-      return {
-        wishlist,
-        wishlist_book: createdWishlistBooks,
-      };
-    });
+    if (booksError) {
+      const { error: rollbackError } = await client
+        .from('wishlist')
+        .delete()
+        .eq('id', wishlist.id);
+
+      if (rollbackError) {
+        throw new InternalServerErrorException(
+          `Failed to add wishlist books (${booksError.message}) and to roll back the wishlist (${rollbackError.message})`,
+        );
+      }
+      this.throwDatabaseError(booksError, 'Failed to add wishlist books');
+    }
+
+    return { wishlist, wishlist_book: createdBooks ?? [] };
   }
 
   async createWishlistBook(
     wishlistId: number,
-    userId: number,
+    userId: string,
     wishlistBookData: CreateWishlistBookDto,
-  ): Promise<WishlistBook> {
-    const wishlist = await this.wishlistModel.findOne({
-      where: { id: wishlistId, user_id: userId },
-    });
+    accessToken: string,
+  ) {
+    const client = this.client(accessToken);
+    await this.getOwnedWishlist(client, wishlistId, userId);
+    await this.getBook(client, wishlistBookData.book_id);
 
-    if (!wishlist) {
-      throw new NotFoundException('Wishlist not found');
+    const { data: existingItem, error: existingError } = await client
+      .from('wishlist_book')
+      .select('id')
+      .eq('wishlist_id', wishlistId)
+      .eq('book_id', wishlistBookData.book_id)
+      .maybeSingle();
+
+    if (existingError) {
+      this.throwDatabaseError(existingError, 'Failed to check wishlist book');
     }
-
-    const book = await this.bookModel.findByPk(wishlistBookData.book_id);
-    if (!book) {
-      throw new NotFoundException('Book not found');
-    }
-
-    const existingWishlistBook = await this.wishlistBookModel.findOne({
-      where: { wishlist_id: wishlistId, book_id: wishlistBookData.book_id },
-    });
-
-    if (existingWishlistBook) {
+    if (existingItem) {
       throw new ConflictException('Book is already in this wishlist');
     }
 
-    return this.wishlistBookModel.create({
-      wishlist_id: wishlistId,
-      book_id: wishlistBookData.book_id,
-      category: wishlistBookData.category,
-    } as WishlistBook);
+    const { data: item, error } = await client
+      .from('wishlist_book')
+      .insert({
+        wishlist_id: wishlistId,
+        book_id: wishlistBookData.book_id,
+        category: wishlistBookData.category,
+      })
+      .select()
+      .single();
+
+    if (error) {
+      this.throwDatabaseError(error, 'Failed to add book to wishlist');
+    }
+    return item;
   }
 
-  async getWishlist(wishlistId: number, userId: number): Promise<
-    WishlistWithBooks
-  > {
-    const wishlist = await this.wishlistModel.findOne({
-      where: { id: wishlistId, user_id: userId },
-    });
-
-    if (!wishlist) {
-      throw new NotFoundException('Wishlist not found');
-    }
-
-    const wishlistBooks = await this.wishlistBookModel.findAll({
-      where: { wishlist_id: wishlistId },
-    });
-
-    const bookIds = wishlistBooks.map((wishlistBook) => wishlistBook.book_id);
-    const books = bookIds.length
-    ? await this.bookModel.findAll({ where: { id: { [Op.in]: bookIds } } })
-    : [];
-    const booksById = new Map(books.map((book) => [book.id, book]));
-    
-    const wishlistBookDetails = wishlistBooks.map((wishlistBook) => {
-      const book = booksById.get(wishlistBook.book_id);
-      if (!book) {
-        throw new NotFoundException('A book associated with this wishlist was not found');
-      }
-
-      return {
-        id: wishlistBook.id,
-        wishlist_id: wishlistBook.wishlist_id,
-        book_id: wishlistBook.book_id,
-        category: wishlistBook.category,
-        book,
-      };
-    });
-
-    return {
-      ...wishlist.toJSON(),
-      wishlist_books: wishlistBookDetails,
-    };
+  async getWishlist(
+    wishlistId: number,
+    userId: string,
+    accessToken: string,
+  ) {
+    const client = this.client(accessToken);
+    const wishlist = await this.getOwnedWishlist(client, wishlistId, userId);
+    const [wishlistWithBooks] = await this.addWishlistBooks(client, [wishlist]);
+    return wishlistWithBooks;
   }
 
   async updateWishlist(
     wishlistId: number,
-    userId: number,
+    userId: string,
     updateData: UpdateWishlistDto,
-  ): Promise<Wishlist> {
+    accessToken: string,
+  ) {
     if (Object.keys(updateData).length === 0) {
       throw new BadRequestException('At least one wishlist field is required');
     }
 
-    const wishlist = await this.wishlistModel.findOne({
-      where: { id: wishlistId, user_id: userId },
-    });
+    const client = this.client(accessToken);
+    await this.getOwnedWishlist(client, wishlistId, userId);
+    const { data: wishlist, error } = await client
+      .from('wishlist')
+      .update(updateData)
+      .eq('id', wishlistId)
+      .eq('user_id', userId)
+      .select()
+      .maybeSingle();
 
+    if (error) {
+      this.throwDatabaseError(error, 'Failed to update wishlist');
+    }
     if (!wishlist) {
       throw new NotFoundException('Wishlist not found');
     }
-
-    await wishlist.update(updateData);
     return wishlist;
   }
 
   async deactivateWishlist(
     wishlistId: number,
-    userId: number,
-  ): Promise<Wishlist> {
-    const wishlist = await this.wishlistModel.findOne({
-      where: { id: wishlistId, user_id: userId },
-    });
+    userId: string,
+    accessToken: string,
+  ) {
+    const client = this.client(accessToken);
+    await this.getOwnedWishlist(client, wishlistId, userId);
+    const { data: wishlist, error } = await client
+      .from('wishlist')
+      .update({ status: 'inactive' })
+      .eq('id', wishlistId)
+      .eq('user_id', userId)
+      .select()
+      .maybeSingle();
 
+    if (error) {
+      this.throwDatabaseError(error, 'Failed to deactivate wishlist');
+    }
     if (!wishlist) {
       throw new NotFoundException('Wishlist not found');
     }
-
-    await wishlist.update({ status: 'inactive' });
     return wishlist;
   }
 
-  async getWishlists(userId: number): Promise<WishlistWithBooks[]> {
-    const wishlists = await this.wishlistModel.findAll({
-      where: { user_id: userId },
-    });
-    const wishlistIds = wishlists.map((wishlist) => wishlist.id);
-    const wishlistBooks = wishlistIds.length
-      ? await this.wishlistBookModel.findAll({
-          where: { wishlist_id: { [Op.in]: wishlistIds } },
-        })
-      : [];
-    const bookIds = [...new Set(wishlistBooks.map(({ book_id }) => book_id))];
-    const books = bookIds.length
-      ? await this.bookModel.findAll({ where: { id: { [Op.in]: bookIds } } })
-      : [];
-    const booksById = new Map(books.map((book) => [book.id, book]));
-    const wishlistBooksByWishlistId = new Map<number, WishlistBookWithBook[]>();
+  async getWishlists(userId: string, accessToken: string) {
+    const client = this.client(accessToken);
+    const { data: wishlists, error } = await client
+      .from('wishlist')
+      .select('*')
+      .eq('user_id', userId);
 
-    for (const wishlistBook of wishlistBooks) {
-      const book = booksById.get(wishlistBook.book_id);
-      if (!book) {
-        throw new NotFoundException(
-          'A book associated with this wishlist was not found',
-        );
-      }
-
-      const wishlistBookDetails =
-        wishlistBooksByWishlistId.get(wishlistBook.wishlist_id) ?? [];
-      wishlistBookDetails.push({
-        id: wishlistBook.id,
-        wishlist_id: wishlistBook.wishlist_id,
-        book_id: wishlistBook.book_id,
-        category: wishlistBook.category,
-        book,
-      });
-      wishlistBooksByWishlistId.set(
-        wishlistBook.wishlist_id,
-        wishlistBookDetails,
-      );
+    if (error) {
+      this.throwDatabaseError(error, 'Failed to retrieve wishlists');
     }
-
-    return wishlists.map((wishlist) => ({
-      ...wishlist.toJSON(),
-      wishlist_books: wishlistBooksByWishlistId.get(wishlist.id) ?? [],
-    }));
+    return this.addWishlistBooks(client, wishlists ?? []);
   }
 
   async deleteWishlistItem(
     wishlistId: number,
     wishlistItemId: number,
-    userId: number,
-  ): Promise<WishlistBook> {
-    const wishlist = await this.wishlistModel.findOne({
-      where: { id: wishlistId, user_id: userId },
-    });
+    userId: string,
+    accessToken: string,
+  ) {
+    const client = this.client(accessToken);
+    await this.getOwnedWishlist(client, wishlistId, userId);
+    const { data: item, error } = await client
+      .from('wishlist_book')
+      .delete()
+      .eq('id', wishlistItemId)
+      .eq('wishlist_id', wishlistId)
+      .select()
+      .maybeSingle();
 
-    if (!wishlist) {
-      throw new NotFoundException('Wishlist not found');
+    if (error) {
+      this.throwDatabaseError(error, 'Failed to delete wishlist book');
     }
-
-    const wishlistItem = await this.wishlistBookModel.findOne({
-      where: { id: wishlistItemId, wishlist_id: wishlistId },
-    });
-
-    if (!wishlistItem) {
+    if (!item) {
       throw new NotFoundException('Wishlist item not found');
     }
-
-    await wishlistItem.destroy();
-    return wishlistItem;
+    return item;
   }
 
   async updateWishlistItem(
     wishlistId: number,
     wishlistItemId: number,
     destinationWishlistId: number,
-    userId: number,
-  ): Promise<WishlistBook> {
-    const [sourceWishlist, destinationWishlist] = await Promise.all([
-      this.wishlistModel.findOne({
-        where: { id: wishlistId, user_id: userId },
-      }),
-      this.wishlistModel.findOne({
-        where: { id: destinationWishlistId, user_id: userId },
-      }),
+    userId: string,
+    accessToken: string,
+  ) {
+    const client = this.client(accessToken);
+    await Promise.all([
+      this.getOwnedWishlist(client, wishlistId, userId),
+      this.getOwnedWishlist(client, destinationWishlistId, userId),
     ]);
 
-    if (!sourceWishlist || !destinationWishlist) {
-      throw new NotFoundException('Wishlist not found');
+    const { data: item, error: itemError } = await client
+      .from('wishlist_book')
+      .select('*')
+      .eq('id', wishlistItemId)
+      .eq('wishlist_id', wishlistId)
+      .maybeSingle();
+
+    if (itemError) {
+      this.throwDatabaseError(itemError, 'Failed to retrieve wishlist book');
     }
-
-    const wishlistItem = await this.wishlistBookModel.findOne({
-      where: { id: wishlistItemId, wishlist_id: wishlistId },
-    });
-
-    if (!wishlistItem) {
+    if (!item) {
       throw new NotFoundException('Wishlist item not found');
     }
-
     if (wishlistId === destinationWishlistId) {
-      return wishlistItem;
+      return item;
     }
 
-    const existingItem = await this.wishlistBookModel.findOne({
-      where: {
-        wishlist_id: destinationWishlistId,
-        book_id: wishlistItem.book_id,
-      },
-    });
+    const { data: existingItem, error: existingError } = await client
+      .from('wishlist_book')
+      .select('id')
+      .eq('wishlist_id', destinationWishlistId)
+      .eq('book_id', item.book_id)
+      .maybeSingle();
 
+    if (existingError) {
+      this.throwDatabaseError(existingError, 'Failed to check destination wishlist');
+    }
     if (existingItem) {
       throw new ConflictException('Book is already in the destination wishlist');
     }
 
-    await wishlistItem.update({ wishlist_id: destinationWishlistId });
-    return wishlistItem;
+    const { data: updatedItem, error } = await client
+      .from('wishlist_book')
+      .update({ wishlist_id: destinationWishlistId })
+      .eq('id', wishlistItemId)
+      .eq('wishlist_id', wishlistId)
+      .select()
+      .maybeSingle();
+
+    if (error) {
+      this.throwDatabaseError(error, 'Failed to move wishlist book');
+    }
+    if (!updatedItem) {
+      throw new NotFoundException('Wishlist item not found');
+    }
+    return updatedItem;
   }
 
-  /**
-   * Generate a normalized dedupe key from title and author
-   */
-  private normalizeKey(title: string, author: string): string {
-    return `${title.toLowerCase().trim()}|${author.toLowerCase().trim()}`;
-  }
+  async libraryCollection(
+    libraryId: number,
+    userId: string,
+    accessToken: string,
+  ) {
+    const client = this.client(accessToken);
+    const { data: library, error: libraryError } = await client
+      .from('library')
+      .select('id, user_id')
+      .eq('id', libraryId)
+      .maybeSingle();
 
-  /**
-   * Find or create a catalog book
-   */
-  private async findOrCreateBook(bookData: {
-    title: string;
-    author: string;
-    isbn?: string;
-    thumbnail?: string;
-    description?: string;
-  }): Promise<Book> {
-    // If ISBN is provided and not empty, use it as the unique key
-    if (bookData.isbn && bookData.isbn.trim()) {
-      let book = await this.bookModel.findOne({
-        where: { isbn: bookData.isbn.trim() },
-      });
-      if (book) {
-        return book;
+    if (libraryError) {
+      this.throwDatabaseError(libraryError, 'Failed to retrieve library');
+    }
+    if (!library) {
+      throw new NotFoundException('Library not found');
+    }
+
+    let ownerId = library.user_id;
+    if (ownerId !== userId) {
+      const { data: access, error: accessError } = await client
+        .from('library_access')
+        .select('id')
+        .eq('library_id', libraryId)
+        .eq('user_id', userId)
+        .eq('status', 'approved')
+        .maybeSingle();
+
+      if (accessError) {
+        this.throwDatabaseError(accessError, 'Failed to check library access');
       }
-      // Create with ISBN
-      return this.bookModel.create({
+      if (!access) {
+        throw new ForbiddenException('You do not have access to this library');
+      }
+    }
+
+    const { data: books, error } = await client
+      .from('book')
+      .select('*')
+      .eq('library_id', libraryId)
+      .eq('owner_id', ownerId);
+
+    if (error) {
+      this.throwDatabaseError(error, 'Failed to retrieve library books');
+    }
+    return books ?? [];
+  }
+
+  async getById(bookId: number, accessToken: string) {
+    return this.getBook(this.client(accessToken), bookId);
+  }
+
+  async create(bookData: BookCreateData, accessToken: string): Promise<BookRow> {
+    const client = this.client(accessToken);
+    const { data: library, error: libraryError } = await client
+      .from('library')
+      .select('id, user_id')
+      .eq('id', bookData.library_id)
+      .maybeSingle();
+
+    if (libraryError) {
+      this.throwDatabaseError(libraryError, 'Failed to retrieve library');
+    }
+    if (!library) {
+      throw new NotFoundException('Library not found');
+    }
+    if (library.user_id !== bookData.owner_id) {
+      throw new ForbiddenException('Only the library owner can add a book');
+    }
+
+    const { data: book, error } = await client
+      .from('book')
+      .insert({
         title: bookData.title,
         author: bookData.author,
-        isbn: bookData.isbn.trim(),
-        isbn_unique: bookData.isbn.trim(),
-        thumbnail: bookData.thumbnail,
-        description: bookData.description,
-      } as any);
-    }
-
-    // Otherwise use normalized title|author as the key
-    const normalizedKey = this.normalizeKey(bookData.title, bookData.author);
-    let book = await this.bookModel.findOne({
-      where: { isbn_unique: normalizedKey },
-    });
-    if (book) {
-      return book;
-    }
-
-    // Create without ISBN
-    return this.bookModel.create({
-      title: bookData.title,
-      author: bookData.author,
-      isbn: null,
-      isbn_unique: normalizedKey,
-      thumbnail: bookData.thumbnail,
-      description: bookData.description,
-    } as any);
-  }
-
-  async libraryCollection(libraryId: number, req: any): Promise<any[]> {
-    try {
-      const authHeader = req.headers.authorization;
-      const token = authHeader && authHeader.split(' ')[1];
-      if (!token) {
-        console.error('Token not found');
-        return [];
-      }
-
-      const userId = await this.jwtService
-        .verifyAsync(token, {
-          secret: jwtConstants.secret,
-        })
-        .then((d) => d.id)
-        .catch((err) => {
-          console.error('Error verifying token:', err);
-        });
-
-      const library_owner = await this.libraryModel.findOne({
-        where: {
-          id: libraryId,
-          user_id: userId,
-        },
-      });
-
-      const libraryData = library_owner?.toJSON();
-
-      if (libraryData) {
-        // User owns the library
-        const copies = await this.libraryBookModel.findAll({
-          where: { library_id: libraryId, owner_id: userId },
-          include: [{ model: Book, as: 'book' }],
-        });
-        return copies;
-      }
-
-      // User doesn't own the library, check for approved access
-      const access = await this.libraryAccessModel.findOne({
-        where: {
-          library_id: libraryId,
-          user_id: userId,
-          status: 'approved',
-        },
-      });
-
-      if (access) {
-        const library = await this.libraryModel.findOne({
-          where: { id: libraryId },
-        });
-
-        if (!library) {
-          throw new NotFoundException('Library not found');
-        }
-
-        return this.libraryBookModel.findAll({
-          where: {
-            library_id: libraryId,
-            owner_id: library.user_id,
-          },
-          include: [{ model: Book, as: 'book' }],
-        });
-      }
-
-      throw new BadRequestException(
-        'You do not have access to this library',
-      );
-    } catch (error) {
-      console.error('Error in libraryCollection:', error);
-      throw new InternalServerErrorException(
-        'Could not fetch library collection',
-      );
-    }
-  }
-
-  /**
-   * Find a single library copy by ID
-   */
-  async findOne(id: number): Promise<LibraryBook> {
-    const copy = await this.libraryBookModel.findOne({
-        where: {
-          book_id: id,
-          // owner_id: 1
-        },
-        include: [{ model: Book, as: 'book' }]
+        isbn: bookData.isbn?.trim() || null,
+        thumbnail: bookData.thumbnail ?? null,
+        description: bookData.description ?? null,
+        library_id: bookData.library_id,
+        owner_id: bookData.owner_id,
+        status: bookData.status ?? 'active',
+        is_private: bookData.is_private ?? false,
+        borrower_id: bookData.borrower_id ?? null,
+        borrowed_at:
+          this.timestamp(bookData.borrowed_at) ?? new Date().toISOString(),
+        return_by_date: this.timestamp(bookData.return_by_date),
       })
+      .select()
+      .single();
 
-    if (!copy) {
-      throw new NotFoundException(`Book copy with id ${id} not found`);
+    if (error) {
+      this.throwDatabaseError(error, 'Failed to create book');
     }
-    return copy;
+    return book;
   }
 
-  /**
-   * Create a new book copy in a library
-   * Finds or creates the catalog book, then creates a library_book copy
-   */
-  async create(bookData: any): Promise<LibraryBook> {
-    // Find or create catalog book
-    const catalogBook = await this.findOrCreateBook({
-      title: bookData.title,
-      author: bookData.author,
-      isbn: bookData.isbn,
-      thumbnail: bookData.thumbnail,
-      description: bookData.description,
-    });
+  async createBatch(
+    userId: string,
+    libraryId: number,
+    bookInputList: CreateBookInputDto[],
+    accessToken: string,
+  ) {
+    const failures: {
+      bookTitle?: string;
+      error: string;
+      data: CreateBookInputDto;
+    }[] = [];
+    const inserted: BookRow[] = [];
 
-    // Create library_book (the physical copy)
-    return this.libraryBookModel.create({
-      book_id: catalogBook.id,
-      library_id: bookData.library_id,
-      owner_id: bookData.owner_id,
-      status: bookData.status || 'active',
-      is_private: bookData.is_private ?? false,
-      borrower_id: bookData.borrower_id || null,
-      borrowed_at: bookData.borrowed_at || new Date(),
-      return_by_date: bookData.return_by_date || null,
-    } as LibraryBook);
-  }
-
-  /**
-   * Update a library book copy
-   * Catalog fields (title, author, isbn, thumbnail, description) update the shared book
-   * Copy fields (status, borrower_id, is_private, return_by_date) update the library_book
-   */
-  async updateBook(id: number, updateData: any): Promise<LibraryBook> {
-    try {
-      const copy = await this.findOne(id);
-
-      // Separate catalog vs copy fields
-      const catalogFields = ['title', 'author', 'isbn', 'thumbnail', 'description'];
-      const catalogUpdates = {};
-      const copyUpdates = {};
-
-      for (const [key, value] of Object.entries(updateData)) {
-        if (catalogFields.includes(key)) {
-          catalogUpdates[key] = value;
-        } else {
-          copyUpdates[key] = value;
-        }
-      }
-
-      // Update catalog book if there are catalog changes
-      if (Object.keys(catalogUpdates).length > 0) {
-        await this.bookModel.update(catalogUpdates, {
-          where: { id: copy.book_id },
+    for (const bookInput of bookInputList) {
+      try {
+        const book = await this.create(
+          {
+            ...bookInput,
+            library_id: libraryId,
+            owner_id: userId,
+            status: bookInput.status || 'active',
+            borrower_id: null,
+            return_by_date: bookInput.return_by_date || null,
+            borrowed_at: new Date(),
+          },
+          accessToken,
+        );
+        inserted.push(book);
+      } catch (error) {
+        failures.push({
+          bookTitle: bookInput.title,
+          error: error instanceof Error ? error.message : 'Unknown database error',
+          data: bookInput,
         });
       }
-
-      // Update library_book copy if there are copy changes
-      if (Object.keys(copyUpdates).length > 0) {
-        await copy.update(copyUpdates);
-      }
-
-      // Return updated copy with book
-      return this.findOne(id);
-    } catch (error) {
-      console.error('Sequelize Update Error:', error);
-      throw error;
     }
+
+    return {
+      message: `Batch process completed. ${failures.length} failure(s) occurred.`,
+      summary: {
+        totalProcessed: bookInputList.length,
+        successCount: inserted.length,
+        failureCount: failures.length,
+      },
+      failures,
+      inserted,
+    };
   }
 
-  /**
-   * Request to borrow a library_book copy
-   */
-  async requestBorrow(libraryBookId: number, borrowerId: number, returnByDate: Date) {
-    const copyRecord = await this.libraryBookModel.findByPk(libraryBookId);
-    if (!copyRecord) {
-      throw new NotFoundException('Book copy not found');
+  async updateBook(
+    bookId: number,
+    updateData: BookUpdateData,
+    userId: string,
+    accessToken: string,
+  ) {
+    const client = this.client(accessToken);
+    const book = await this.getBook(client, bookId);
+    if (book.owner_id !== userId) {
+      throw new ForbiddenException('Only the book owner can update this book');
     }
-    const copy = copyRecord.toJSON();
-    if (!copy) {
-      throw new NotFoundException('Book copy not found');
+
+    const updates: BookUpdateData = {};
+    if (updateData.title !== undefined) updates.title = updateData.title;
+    if (updateData.author !== undefined) updates.author = updateData.author;
+    if (updateData.isbn !== undefined) updates.isbn = updateData.isbn;
+    if (updateData.thumbnail !== undefined) {
+      updates.thumbnail = updateData.thumbnail;
     }
-    if (copy.is_private) {
+    if (updateData.description !== undefined) {
+      updates.description = updateData.description;
+    }
+    if (updateData.status !== undefined) updates.status = updateData.status;
+    if (updateData.borrower_id !== undefined) {
+      updates.borrower_id = updateData.borrower_id;
+    }
+    if (updateData.is_private !== undefined) {
+      updates.is_private = updateData.is_private;
+    }
+    if (updateData.borrowed_at !== undefined) {
+      updates.borrowed_at = this.timestamp(updateData.borrowed_at);
+    }
+    if (updateData.return_by_date !== undefined) {
+      updates.return_by_date = this.timestamp(updateData.return_by_date);
+    }
+
+    if (Object.keys(updates).length === 0) {
+      throw new BadRequestException('No valid book fields provided for update');
+    }
+
+    const { data: updatedBook, error } = await client
+      .from('book')
+      .update(updates)
+      .eq('id', bookId)
+      .eq('owner_id', userId)
+      .select()
+      .maybeSingle();
+
+    if (error) {
+      this.throwDatabaseError(error, 'Failed to update book');
+    }
+    if (!updatedBook) {
+      throw new NotFoundException('Book not found');
+    }
+    return updatedBook;
+  }
+
+  async requestBorrow(
+    bookId: number,
+    borrowerId: string,
+    returnByDate: string | Date,
+    accessToken: string,
+  ) {
+    const client = this.client(accessToken);
+    const book = await this.getBook(client, bookId);
+    if (book.is_private) {
       throw new BadRequestException('Book is not available for borrowing');
     }
-
-    const existingRequest = await this.bookRequestModel.findOne({
-      where: { library_book_id: libraryBookId, borrower_id: borrowerId, status: 'pending' },
-    });
-
-    if (existingRequest) {
+    if (book.owner_id === borrowerId) {
+      throw new BadRequestException('You cannot request to borrow your own book');
+    }
+    if (book.library_id === null) {
       throw new BadRequestException(
+        'This book is not associated with a library',
+      );
+    }
+
+    const { data: existingRequest, error: existingError } = await client
+      .from('book_access')
+      .select('id')
+      .eq('book_id', bookId)
+      .eq('borrower_id', borrowerId)
+      .eq('status', 'pending')
+      .maybeSingle();
+
+    if (existingError) {
+      this.throwDatabaseError(existingError, 'Failed to check borrow request');
+    }
+    if (existingRequest) {
+      throw new ConflictException(
         'You have already requested to borrow this book',
       );
     }
 
-    return this.bookRequestModel.create({
-      library_book_id: libraryBookId,
-      borrower_id: borrowerId,
-      owner_id: copy.owner_id,
-      library_id: copy.library_id,
-      return_by_date: returnByDate,
-      status: 'pending',
-    } as BookRequest);
-  }
+    const { data: request, error } = await client
+      .from('book_access')
+      .insert({
+        book_id: bookId,
+        borrower_id: borrowerId,
+        owner_id: book.owner_id,
+        library_id: book.library_id,
+        return_by_date: this.timestamp(returnByDate),
+        status: 'pending',
+      })
+      .select()
+      .single();
 
-  /**
-   * Respond to a borrow request
-   */
-  async respondToBorrow(requestId: number, response: string) {
-    try {
-      const request = await this.bookRequestModel.findByPk(requestId);
-      if (!request) {
-        throw new NotFoundException('Borrow request not found');
-      }
-
-      const copy = await this.libraryBookModel.findByPk(request.library_book_id);
-      if (!copy) {
-        throw new NotFoundException('Book copy not found');
-      }
-
-      if (response === 'approved') {
-        await this.libraryBookModel.update(
-          {
-            borrower_id: request.borrower_id,
-            status: 'borrowed',
-            return_by_date: request.return_by_date,
-          },
-          { where: { id: request.library_book_id } },
-        );
-
-        await this.bookRequestModel.update(
-          {
-            status: 'approved',
-            approved_at: new Date(),
-          },
-          { where: { id: requestId } },
-        );
-      } else if (response === 'rejected') {
-        await this.bookRequestModel.update(
-          {
-            status: 'rejected',
-            approved_at: new Date(),
-          },
-          { where: { id: requestId } },
-        );
-      }
-
-      const updatedRequest = await this.bookRequestModel.findByPk(requestId);
-      return updatedRequest;
-    } catch (error) {
-      console.error('Error in respondToBorrow:', error);
-      throw new InternalServerErrorException(
-        'An error occurred while responding to the borrow request',
-      );
+    if (error) {
+      this.throwDatabaseError(error, 'Failed to create borrow request');
     }
+    return request;
   }
 
-  /**
-   * Get all borrow requests for an owner
-   */
-  async getBorrowRequests(ownerId: number) {
-    try {
-      const requests = await this.bookRequestModel.findAll({
-        where: { owner_id: ownerId },
-        include: [
-          { model: LibraryBook, as: 'library_book', include: [Book] },
-        ],
-      });
-      if (!requests || requests.length === 0) {
-        throw new NotFoundException(
-          'No pending borrow requests found or the owner id is incorrect',
-        );
-      }
-      return requests;
-    } catch (error) {
-      throw new InternalServerErrorException(
-        'An error occurred while retrieving borrow requests',
-      );
+  async respondToBorrow(
+    requestId: number,
+    response: 'approved' | 'rejected',
+    ownerId: string,
+    accessToken: string,
+  ) {
+    const client = this.client(accessToken);
+    const { data: request, error: requestError } = await client
+      .from('book_access')
+      .select('*')
+      .eq('id', requestId)
+      .maybeSingle();
+
+    if (requestError) {
+      this.throwDatabaseError(requestError, 'Failed to retrieve borrow request');
     }
-  }
-
-  /**
-   * Fetch all borrow requests for a given library_book copy
-   */
-  async getLibraryBorrowRequests(libraryBookId: number) {
-    try {
-      // Fetch all borrow requests for the given library_book ID
-      const bookRequests = await this.bookRequestModel.findAll({
-        where: { library_book_id: libraryBookId },
-      });
-      console.log("getLibraryBorrowRequests: ", bookRequests)
-
-      if (!bookRequests || bookRequests.length === 0) {
-        console.error(
-          'No borrow requests found for this book',
-        );
-      }
-
-      // Fetch user details for each borrow request
-      const enrichedRequests = await Promise.all(
-        bookRequests.map(async (request) => {
-          const user = await this.userModel.findOne({
-            where: { id: request.borrower_id },
-          });
-
-          return {
-            ...request.toJSON(),
-            name: user?.toJSON().name || null,
-            email: user?.toJSON().email || null,
-          };
-        }),
-      );
-
-      return enrichedRequests;
-    } catch (error) {
-      console.error('Error in getLibraryBorrowRequests:', error);
-      throw new InternalServerErrorException(
-        'An error occurred while retrieving borrow requests for the book',
-      );
+    if (!request) {
+      throw new NotFoundException('Borrow request not found');
     }
-  }
-
-  /**
-   * Get library_book copy by ID
-   */
-  async getById(libraryBookId: number): Promise<LibraryBook> {
-    try {
-      const copy = await this.libraryBookModel.findByPk(libraryBookId, {
-        include: [{ model: Book, as: 'book' }],
-      });
-      if (!copy) {
-        throw new NotFoundException(`Book copy with libraryBookId ${libraryBookId} not found`);
-      }
-      return copy;
-    } catch (error) {
-      throw new InternalServerErrorException(
-        'Error while fetching book details',
-      );
-    }
-  }
-
-  /**
-   * Update thumbnail for a catalog book (shared across all copies)
-   */
-  async updateThumbnail(
-    catalogBookId: number,
-    thumbnail: string,
-  ): Promise<Book> {
-    const book = await this.bookModel.findByPk(catalogBookId);
-    if (!book) {
-      throw new NotFoundException(`Book with id ${catalogBookId} not found`);
+    if (request.owner_id !== ownerId) {
+      throw new ForbiddenException('Only the book owner can respond to requests');
     }
 
-    await this.bookModel.update({ thumbnail }, { where: { id: catalogBookId } });
+    if (response === 'approved') {
+      const { error: bookError } = await client
+        .from('book')
+        .update({
+          borrower_id: request.borrower_id,
+          status: 'borrowed',
+          return_by_date: request.return_by_date,
+        })
+        .eq('id', request.book_id)
+        .eq('owner_id', ownerId);
 
-    const updatedBook = await this.bookModel.findByPk(catalogBookId);
-    if (!updatedBook) {
-      throw new InternalServerErrorException(
-        'Unable to retrieve the updated book',
-      );
+      if (bookError) {
+        this.throwDatabaseError(bookError, 'Failed to approve book borrow');
+      }
     }
 
-    return updatedBook;
-  }
+    const { data: updatedRequest, error } = await client
+      .from('book_access')
+      .update({
+        status: response,
+        approved_at: new Date().toISOString(),
+      })
+      .eq('id', requestId)
+      .eq('owner_id', ownerId)
+      .select()
+      .maybeSingle();
 
-  /**
-   * Get all books borrowed by a user
-   */
-  async borrowedBooks(borrower_id: number): Promise<LibraryBook[]> {
-    const copies = await this.libraryBookModel.findAll({
-      where: {
-        borrower_id: borrower_id,
-      },
-      include: [{ model: Book, as: 'book' }],
-    });
-    return copies;
-  }
-
-  /**
-   * Create or update a book handover for a library_book copy
-   */
-  async createBookHandover(handoverDetails: {
-    library_book_id: number;
-    meeting_date: Date;
-    borrower_id: number;
-    meeting_time: string;
-    lastEditorId: number;
-    handover_status: HandoverStatus;
-    meeting_location: string;
-    borrower_phone_number: string;
-    lender_phone_number: string;
-    handover_confirmed: boolean;
-    book_handover_type: 'return' | 'borrow';
-    handover_pin: number | undefined;
-  }) {
-    try {
-      const copy = await this.libraryBookModel.findByPk(handoverDetails.library_book_id);
-      if (!copy?.toJSON()) {
-        throw new NotFoundException('Book copy not found.');
-      }
-
-      const existingHandover = await this.bookHandoverModel.findOne({
-        where: {
-          library_book_id: handoverDetails.library_book_id,
-          borrower_id: handoverDetails.borrower_id,
-          lender_id: copy?.toJSON().owner_id,
-          book_handover_type: handoverDetails?.book_handover_type || 'borrow',
-        },
-      });
-
-      if (existingHandover) {
-        const updatedHandover = await existingHandover.update({
-          meeting_time: handoverDetails.meeting_time,
-          meeting_date: handoverDetails.meeting_date,
-          handover_confirmed: handoverDetails.handover_confirmed,
-          meeting_location: handoverDetails.meeting_location,
-          borrower_phone_number: handoverDetails.borrower_phone_number,
-          lender_phone_number: handoverDetails.lender_phone_number,
-          last_editor_id: handoverDetails.lastEditorId,
-          handover_status: handoverDetails.handover_status,
-          handover_pin: handoverDetails.handover_pin,
-          book_handover_type: handoverDetails?.book_handover_type || 'borrow',
-        });
-        return updatedHandover;
-      }
-
-      const newHandover = await this.bookHandoverModel.create({
-        handover_confirmed: false,
-        handover_status: 'pending',
-        library_book_id: handoverDetails.library_book_id,
-        lender_id: copy?.toJSON().owner_id,
-        borrower_id: handoverDetails.borrower_id,
-        meeting_time: handoverDetails.meeting_time,
-        meeting_date: handoverDetails.meeting_date,
-        meeting_location: handoverDetails.meeting_location,
-        borrower_phone_number: handoverDetails.borrower_phone_number,
-        lender_phone_number: handoverDetails.lender_phone_number,
-        last_editor_id: handoverDetails.lastEditorId,
-        handover_pin: handoverDetails.handover_pin,
-        book_handover_type: handoverDetails.book_handover_type,
-      } as BookHandover);
-
-      return newHandover;
-    } catch (error) {
-      console.error('Error in createBookHandover:', error);
-      if (
-        error instanceof NotFoundException ||
-        error instanceof BadRequestException
-      ) {
-        throw error;
-      }
-      throw new InternalServerErrorException(
-        'An error occurred while creating the book handover',
-      );
+    if (error) {
+      this.throwDatabaseError(error, 'Failed to respond to borrow request');
     }
+    if (!updatedRequest) {
+      throw new NotFoundException('Borrow request not found');
+    }
+    return updatedRequest;
   }
 
-  /**
-   * Get the latest handover for a library_book copy
-   */
-  async getBookHandoverByBookId(libraryBookId: number) {
-    try {
-      const handover = await this.bookHandoverModel.findOne({
-        where: { library_book_id: libraryBookId },
-        order: [['createdat', 'DESC']],
-      });
+  async getBorrowRequests(ownerId: string, accessToken: string) {
+    const client = this.client(accessToken);
+    const { data: requests, error } = await client
+      .from('book_access')
+      .select('*')
+      .eq('owner_id', ownerId);
 
-      if (!handover) {
-        throw new NotFoundException(
-          `Handover record for library_book_id ${libraryBookId} not found`,
-        );
-      }
-
-      return handover;
-    } catch (error) {
-      console.error('Error in getBookHandoverByBookId:', error);
+    if (error) {
+      this.throwDatabaseError(error, 'Failed to retrieve borrow requests');
+    }
+    if (!requests?.length) {
       return [];
     }
+
+    const bookIds = [...new Set(requests.map(({ book_id }) => book_id))];
+    const { data: books, error: booksError } = await client
+      .from('book')
+      .select('*')
+      .in('id', bookIds);
+
+    if (booksError) {
+      this.throwDatabaseError(booksError, 'Failed to retrieve requested books');
+    }
+    const booksById = new Map<number, BookRow>();
+    for (const book of books ?? []) {
+      booksById.set(book.id, book);
+    }
+
+    return requests.map((request) => ({
+      ...request,
+      library_book: booksById.get(request.book_id) ?? null,
+    }));
+  }
+
+  async getLibraryBorrowRequests(
+    bookId: number,
+    ownerId: string,
+    accessToken: string,
+  ) {
+    const client = this.client(accessToken);
+    const book = await this.getBook(client, bookId);
+    if (book.owner_id !== ownerId) {
+      throw new ForbiddenException('Only the book owner can view these requests');
+    }
+
+    const { data: requests, error } = await client
+      .from('book_access')
+      .select('*')
+      .eq('book_id', bookId);
+
+    if (error) {
+      this.throwDatabaseError(error, 'Failed to retrieve borrow requests');
+    }
+    const borrowerIds = [
+      ...new Set((requests ?? []).map(({ borrower_id }) => borrower_id)),
+    ];
+    const { data: profiles, error: profilesError } = borrowerIds.length
+      ? await client
+          .from('profiles')
+          .select('id, name:display_name, email')
+          .in('id', borrowerIds)
+      : { data: [], error: null };
+
+    if (profilesError) {
+      this.throwDatabaseError(profilesError, 'Failed to retrieve borrowers');
+    }
+    const profilesById = new Map<string, any>();
+    for (const profile of profiles ?? []) {
+      profilesById.set(profile.id, profile);
+    }
+
+    return (requests ?? []).map((request) => ({
+      ...request,
+      name: profilesById.get(request.borrower_id)?.name ?? null,
+      email: profilesById.get(request.borrower_id)?.email ?? null,
+    }));
+  }
+
+  async updateThumbnail(
+    bookId: number,
+    thumbnail: string,
+    ownerId: string,
+    accessToken: string,
+  ) {
+    const client = this.client(accessToken);
+    await this.getBook(client, bookId);
+    const { data: book, error } = await client
+      .from('book')
+      .update({ thumbnail })
+      .eq('id', bookId)
+      .eq('owner_id', ownerId)
+      .select()
+      .maybeSingle();
+
+    if (error) {
+      this.throwDatabaseError(error, 'Failed to update book thumbnail');
+    }
+    if (!book) {
+      throw new ForbiddenException('Only the book owner can update this thumbnail');
+    }
+    return book;
+  }
+
+  async borrowedBooks(
+    borrowerId: string,
+    userId: string,
+    accessToken: string,
+  ) {
+    if (borrowerId !== userId) {
+      throw new ForbiddenException('You can only view your borrowed books');
+    }
+
+    const { data: books, error } = await this.client(accessToken)
+      .from('book')
+      .select('*')
+      .eq('borrower_id', borrowerId);
+
+    if (error) {
+      this.throwDatabaseError(error, 'Failed to retrieve borrowed books');
+    }
+    return books ?? [];
+  }
+
+  async createBookHandover(
+    handoverDetails: {
+      library_book_id: number;
+      meeting_date: string | Date;
+      borrower_id: string;
+      meeting_time: string;
+      lastEditorId: string;
+      handover_status: HandoverStatus;
+      meeting_location: string;
+      borrower_phone_number: string;
+      lender_phone_number: string;
+      handover_confirmed: boolean;
+      book_handover_type: HandoverType;
+      handover_pin?: number;
+    },
+    userId: string,
+    accessToken: string,
+  ) {
+    const client = this.client(accessToken);
+    const book = await this.getBook(client, handoverDetails.library_book_id);
+
+    if (
+      book.owner_id !== userId &&
+      book.borrower_id !== userId &&
+      handoverDetails.borrower_id !== userId
+    ) {
+      throw new ForbiddenException('You cannot create this book handover');
+    }
+    if (handoverDetails.lastEditorId !== userId) {
+      throw new ForbiddenException('Invalid handover editor');
+    }
+
+    const handoverData = {
+      borrower_id: handoverDetails.borrower_id,
+      lender_id: book.owner_id,
+      meeting_time: handoverDetails.meeting_time,
+      meeting_date:
+        handoverDetails.meeting_date instanceof Date
+          ? handoverDetails.meeting_date.toISOString().slice(0, 10)
+          : handoverDetails.meeting_date,
+      handover_confirmed: handoverDetails.handover_confirmed,
+      meeting_location: handoverDetails.meeting_location,
+      borrower_phone_number: handoverDetails.borrower_phone_number,
+      lender_phone_number: handoverDetails.lender_phone_number,
+      last_editor_id: userId,
+      handover_status: handoverDetails.handover_status,
+      handover_pin: handoverDetails.handover_pin,
+      book_handover_type: handoverDetails.book_handover_type,
+    };
+
+    const { data: existingHandover, error: existingError } = await client
+      .from('book_handovers')
+      .select('*')
+      .eq('book_id', book.id)
+      .eq('borrower_id', handoverDetails.borrower_id)
+      .eq('lender_id', book.owner_id)
+      .eq('book_handover_type', handoverDetails.book_handover_type)
+      .maybeSingle();
+
+    if (existingError) {
+      this.throwDatabaseError(existingError, 'Failed to check book handover');
+    }
+
+    const handoverResult = existingHandover
+      ? await client
+          .from('book_handovers')
+          .update(handoverData)
+          .eq('id', existingHandover.id)
+          .select()
+          .single()
+      : await client
+          .from('book_handovers')
+          .insert({
+            ...handoverData,
+            book_id: book.id,
+          })
+          .select()
+          .single();
+
+    if (handoverResult.error) {
+      this.throwDatabaseError(
+        handoverResult.error,
+        'Failed to save book handover',
+      );
+    }
+    const handover = handoverResult.data;
+    return { ...handover, library_book_id: handover.book_id };
+  }
+
+  async getBookHandoverByBookId(
+    bookId: number,
+    userId: string,
+    accessToken: string,
+  ) {
+    const client = this.client(accessToken);
+    const book = await this.getBook(client, bookId);
+    if (book.owner_id !== userId && book.borrower_id !== userId) {
+      throw new ForbiddenException('You cannot view this book handover');
+    }
+
+    const { data: handover, error } = await client
+      .from('book_handovers')
+      .select('*')
+      .eq('book_id', bookId)
+      .order('createdat', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (error) {
+      this.throwDatabaseError(error, 'Failed to retrieve book handover');
+    }
+    return handover ? { ...handover, library_book_id: handover.book_id } : [];
   }
 }

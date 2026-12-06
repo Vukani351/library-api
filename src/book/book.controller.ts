@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-unsafe-assignment */
 import {
+  BadRequestException,
   Controller,
   Get,
   Post,
@@ -10,14 +11,17 @@ import {
   UseGuards,
   Req,
   NotFoundException,
+  ForbiddenException,
   UploadedFile,
   UseInterceptors,
   ParseIntPipe,
   UnauthorizedException,
 } from '@nestjs/common';
+import type { Request } from 'express';
+import type { User as SupabaseUser } from '@supabase/supabase-js';
 import { BookService } from './book.service';
-import { Book } from '../models/book.model';
-import { AuthGuard } from 'src/auth/auth.guard';
+import type { BookUpdateData } from './book.service';
+import { SupabaseAuthGuard } from 'src/auth/supabase-auth.guard';
 import { ImageFactory } from 'src/cloudinary/image.factory';
 import { FileInterceptor } from '@nestjs/platform-express';
 import {
@@ -25,6 +29,9 @@ import {
   CreateWishlistDto,
 } from 'src/dto/CreateWishlistDto';
 import { UpdateWishlistDto } from 'src/dto/UpdateWishlistDto';
+import { CreateBookInputDto } from 'src/dto/CreateBookInputDto';
+
+type AuthenticatedRequest = Request & { user: SupabaseUser };
 
 @Controller('book')
 export class BookController {
@@ -33,125 +40,186 @@ export class BookController {
     private readonly imageFactory: ImageFactory,
   ) {}
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Get('library/:libraryId')
   async getAllLibraryBooks(
-    @Param('libraryId') id: number,
-    @Req() req: any,
-  ): Promise<Book[]> {
-    return this.bookService.libraryCollection(id, req);
+    @Param('libraryId', ParseIntPipe) id: number,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.bookService.libraryCollection(
+      id,
+      req.user.id,
+      this.getAccessToken(req),
+    );
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Get(':libraryBookId')
-  async findOne(@Param('libraryBookId') libraryBookId: number): Promise<any> {
-    return this.bookService.findOne(libraryBookId);
+  async findOne(
+    @Param('libraryBookId', ParseIntPipe) libraryBookId: number,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.bookService.getById(
+      libraryBookId,
+      this.getAccessToken(req),
+    );
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Post('/new')
-  async create(@Body() bookData: any, @Req() req: any): Promise<any> {
+  async create(
+    @Body() bookData: CreateBookInputDto,
+    @Req() req: AuthenticatedRequest,
+  ) {
     const userId = req.user?.id;
     if (!userId) {
       throw new NotFoundException('User not authenticated');
     }
+    const libraryId = bookData.library_id;
+    if (typeof libraryId !== 'number' || !Number.isInteger(libraryId)) {
+      throw new BadRequestException('A valid library_id is required');
+    }
     return await this.bookService.create({
       thumbnail: bookData.thumbnail,
       description: bookData.description,
-      library_id: bookData.library_id,
+      library_id: libraryId,
       title: bookData.title,
       author: bookData.author,
       isbn: bookData['isbn'] || null,
       owner_id: userId,
       status: 'active',
       is_private: bookData.is_private ?? false,
-    });
+    }, this.getAccessToken(req));
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Put('update/:libraryBookId')
   async update(
-    @Param('libraryBookId') libraryBookId: number,
-    @Body() updateData: Partial<any>,
-  ): Promise<any> {
-    return this.bookService.updateBook(libraryBookId, updateData);
+    @Param('libraryBookId', ParseIntPipe) libraryBookId: number,
+    @Body() updateData: BookUpdateData,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.bookService.updateBook(
+      libraryBookId,
+      updateData,
+      req.user.id,
+      this.getAccessToken(req),
+    );
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Post(':libraryBookId/request-borrow')
   async requestBorrow(
-    @Param('libraryBookId') libraryBookId: number,
-    @Body('borrowerId') borrowerId: number,
-    @Body('returnByDate') returnByDate: Date,
+    @Param('libraryBookId', ParseIntPipe) libraryBookId: number,
+    @Body('returnByDate') returnByDate: string,
+    @Req() req: AuthenticatedRequest,
   ) {
-    return this.bookService.requestBorrow(libraryBookId, borrowerId, returnByDate);
+    return this.bookService.requestBorrow(
+      libraryBookId,
+      req.user.id,
+      returnByDate,
+      this.getAccessToken(req),
+    );
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Post('borrow/:requestId/approve')
-  async approveBorrow(@Param('requestId') requestId: number) {
-    return this.bookService.respondToBorrow(requestId, 'approved');
+  async approveBorrow(
+    @Param('requestId', ParseIntPipe) requestId: number,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.bookService.respondToBorrow(
+      requestId,
+      'approved',
+      req.user.id,
+      this.getAccessToken(req),
+    );
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Post('borrow/:requestId/reject')
-  async rejectBorrow(@Param('requestId') requestId: number) {
-    return this.bookService.respondToBorrow(requestId, 'rejected');
+  async rejectBorrow(
+    @Param('requestId', ParseIntPipe) requestId: number,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.bookService.respondToBorrow(
+      requestId,
+      'rejected',
+      req.user.id,
+      this.getAccessToken(req),
+    );
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Get('borrow-requests/:ownerId')
-  async getBorrowRequests(@Param('ownerId') ownerId: number) {
-    /* TODO:
-     * fix this to return the borrow requests
-     * remove this comment so that we have this errror fixed for the entire application
-     */
-    return this.bookService.getBorrowRequests(ownerId);
+  async getBorrowRequests(
+    @Param('ownerId') ownerId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    if (ownerId !== req.user.id) {
+      throw new ForbiddenException('You can only view your own borrow requests');
+    }
+    return this.bookService.getBorrowRequests(
+      ownerId,
+      this.getAccessToken(req),
+    );
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Get('requests/:libraryBookId')
-  async getLibraryBorrowRequests(@Param('libraryBookId') libraryBookId: number) {
-    return this.bookService.getLibraryBorrowRequests(libraryBookId);
+  async getLibraryBorrowRequests(
+    @Param('libraryBookId', ParseIntPipe) libraryBookId: number,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.bookService.getLibraryBorrowRequests(
+      libraryBookId,
+      req.user.id,
+      this.getAccessToken(req),
+    );
   }
 
-  @UseGuards(AuthGuard)
-  @Get(':libraryBookId')
-  async getBookById(@Param('libraryBookId') libraryBookId: number): Promise<any> {
-    return this.bookService.getById(libraryBookId);
-  }
-
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @UseInterceptors(FileInterceptor('thumbnail'))
   @Post(':libraryBookId/thumbnail')
   async updateThumbnail(
-    @Param('libraryBookId') libraryBookId: number,
+    @Param('libraryBookId', ParseIntPipe) libraryBookId: number,
     @UploadedFile() thumbnail: Express.Multer.File,
-  ): Promise<any> {
+    @Req() req: AuthenticatedRequest,
+  ) {
     if (!thumbnail) {
       throw new NotFoundException('Thumbnail is required');
     }
 
-    // Get the library_book to find the associated catalog book
-    const copy = await this.bookService.getById(libraryBookId);
+    // Verify the selected library copy before uploading its thumbnail.
+    const copy = await this.bookService.getById(
+      libraryBookId,
+      this.getAccessToken(req),
+    );
+    if (copy.owner_id !== req.user.id) {
+      throw new ForbiddenException('Only the book owner can update this thumbnail');
+    }
 
     const publicUrl = await this.imageFactory.saveImage(
       'book_thumbnail',
       thumbnail,
     );
 
-    // Update the shared catalog book thumbnail
-    return this.bookService.updateThumbnail(copy.book_id, publicUrl);
+    // Save the Cloudinary URL on the Supabase book row.
+    return this.bookService.updateThumbnail(
+      copy.id,
+      publicUrl,
+      req.user.id,
+      this.getAccessToken(req),
+    );
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Post(':libraryBookId/handover')
   async createBookHandover(
-    @Param('libraryBookId') libraryBookId: number,
+    @Param('libraryBookId', ParseIntPipe) libraryBookId: number,
     @Body('meeting_location') meetingLocation: string,
-    @Body('last_editor_id') lastEditorId: number,
-    @Body('borrower_id') borrowerId: number,
-    @Body('meeting_date') meetingDate: Date,
+    @Body('borrower_id') borrowerId: string,
+    @Body('meeting_date') meetingDate: string,
     @Body('meeting_time') meetingTime: string,
     @Body('borrower_phone_number') borrowerPhoneNumber: string,
     @Body('lender_phone_number') lenderPhoneNumber: string,
@@ -159,57 +227,83 @@ export class BookController {
     handoverStatus: 'pending' | 'approved' | 'rejected',
     @Body('handover_confirmed') handoverConfirmed: boolean,
     @Body('book_handover_type') bookHandoverType: 'return' | 'borrow',
+    @Req() req: AuthenticatedRequest,
   ) {
-    return this.bookService.createBookHandover({
-      library_book_id: libraryBookId,
-      borrower_id: borrowerId,
-      borrower_phone_number: borrowerPhoneNumber,
-      lastEditorId: lastEditorId,
-      lender_phone_number: lenderPhoneNumber,
-      meeting_date: meetingDate,
-      meeting_time: meetingTime,
-      meeting_location: meetingLocation,
-      handover_status: handoverStatus,
-      handover_confirmed: handoverConfirmed,
-      book_handover_type: bookHandoverType,
-      handover_pin: handoverConfirmed
-        ? Math.floor(100000 + Math.random() * 2000)
-        : undefined,
-    });
+    return this.bookService.createBookHandover(
+      {
+        library_book_id: libraryBookId,
+        borrower_id: borrowerId,
+        borrower_phone_number: borrowerPhoneNumber,
+        lastEditorId: req.user.id,
+        lender_phone_number: lenderPhoneNumber,
+        meeting_date: meetingDate,
+        meeting_time: meetingTime,
+        meeting_location: meetingLocation,
+        handover_status: handoverStatus,
+        handover_confirmed: handoverConfirmed,
+        book_handover_type: bookHandoverType,
+        handover_pin: handoverConfirmed
+          ? Math.floor(100000 + Math.random() * 2000)
+          : undefined,
+      },
+      req.user.id,
+      this.getAccessToken(req),
+    );
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Get(':libraryBookId/handover')
-  async getBookHandover(@Param('libraryBookId') libraryBookId: number) {
-    return this.bookService.getBookHandoverByBookId(libraryBookId);
+  async getBookHandover(
+    @Param('libraryBookId', ParseIntPipe) libraryBookId: number,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.bookService.getBookHandoverByBookId(
+      libraryBookId,
+      req.user.id,
+      this.getAccessToken(req),
+    );
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Get(':borrowerId/borrowed')
-  async find(@Param('borrowerId') borrowerId: number): Promise<any[]> {
-    return this.bookService.borrowedBooks(borrowerId);
+  async find(
+    @Param('borrowerId') borrowerId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.bookService.borrowedBooks(
+      borrowerId,
+      req.user.id,
+      this.getAccessToken(req),
+    );
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Post('wishlist')
-  createWishlist(@Body() wishlist: CreateWishlistDto, @Req() req: any) {
+  createWishlist(
+    @Body() wishlist: CreateWishlistDto,
+    @Req() req: AuthenticatedRequest,
+  ) {
     const userId = req.user?.id;
-    if (typeof userId !== 'number') {
+    if (typeof userId !== 'string') {
       throw new UnauthorizedException('User not authenticated');
     }
 
-    return this.bookService.createWishlist(userId, wishlist);
+    return this.bookService.createWishlist(
+      userId,
+      wishlist,
+      this.getAccessToken(req),
+    );
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Post('wishlist/:wishlistId/new')
   createWishlistBook(
     @Param('wishlistId', ParseIntPipe) wishlistId: number,
     @Body() wishlistBook: CreateWishlistBookDto,
-    @Req() req: any,
+    @Req() req: AuthenticatedRequest,
   ) {
     const userId = req.user?.id;
-    if (typeof userId !== 'number') {
+    if (typeof userId !== 'string') {
       throw new UnauthorizedException('User not authenticated');
     }
 
@@ -217,72 +311,86 @@ export class BookController {
       wishlistId,
       userId,
       wishlistBook,
+      this.getAccessToken(req),
     );
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Get('wishlist/user')
-  getWishlists(@Req() req: any) {
+  getWishlists(@Req() req: AuthenticatedRequest) {
     const userId = req.user?.id;
-    if (typeof userId !== 'number') {
+    if (typeof userId !== 'string') {
       throw new UnauthorizedException('User not authenticated');
     }
 
-    return this.bookService.getWishlists(userId);
+    return this.bookService.getWishlists(userId, this.getAccessToken(req));
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Get('wishlist/:wishlistId')
   getWishlist(
     @Param('wishlistId', ParseIntPipe) wishlistId: number,
-    @Req() req: any,
+    @Req() req: AuthenticatedRequest,
   ) {
     const userId = req.user?.id;
-    if (typeof userId !== 'number') {
+    if (typeof userId !== 'string') {
       throw new UnauthorizedException('User not authenticated');
     }
 
-    return this.bookService.getWishlist(wishlistId, userId);
+    return this.bookService.getWishlist(
+      wishlistId,
+      userId,
+      this.getAccessToken(req),
+    );
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Put('wishlist/:wishlistId')
   updateWishlist(
     @Param('wishlistId', ParseIntPipe) wishlistId: number,
     @Body() updateData: UpdateWishlistDto,
-    @Req() req: any,
+    @Req() req: AuthenticatedRequest,
   ) {
     const userId = req.user?.id;
-    if (typeof userId !== 'number') {
+    if (typeof userId !== 'string') {
       throw new UnauthorizedException('User not authenticated');
     }
 
-    return this.bookService.updateWishlist(wishlistId, userId, updateData);
+    return this.bookService.updateWishlist(
+      wishlistId,
+      userId,
+      updateData,
+      this.getAccessToken(req),
+    );
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Delete('wishlist/:wishlistId')
   deactivateWishlist(
     @Param('wishlistId', ParseIntPipe) wishlistId: number,
-    @Req() req: any,
+    @Req() req: AuthenticatedRequest,
   ) {
     const userId = req.user?.id;
-    if (typeof userId !== 'number') {
+    if (typeof userId !== 'string') {
       throw new UnauthorizedException('User not authenticated');
     }
 
-    return this.bookService.deactivateWishlist(wishlistId, userId);
+    return this.bookService.deactivateWishlist(
+      wishlistId,
+      userId,
+      this.getAccessToken(req),
+    );
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Delete('wishlist/:wishlistId/book/:wishlistItemId')
   deleteWishlistItem(
     @Param('wishlistId', ParseIntPipe) wishlistId: number,
     @Param('wishlistItemId', ParseIntPipe) wishlistItemId: number,
-    @Req() req: any,
+    @Req() req: AuthenticatedRequest,
   ) {
     const userId = req.user?.id;
-    if (typeof userId !== 'number') {
+    if (typeof userId !== 'string') {
       throw new UnauthorizedException('User not authenticated');
     }
 
@@ -290,19 +398,20 @@ export class BookController {
       wishlistId,
       wishlistItemId,
       userId,
+      this.getAccessToken(req),
     );
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Put('wishlist/:wishlistId/book/:wishlistItemId')
   updateWishlistItem(
     @Param('wishlistId', ParseIntPipe) wishlistId: number,
     @Param('wishlistItemId', ParseIntPipe) wishlistItemId: number,
     @Body('wishlist_id', ParseIntPipe) destinationWishlistId: number,
-    @Req() req: any,
+    @Req() req: AuthenticatedRequest,
   ) {
     const userId = req.user?.id;
-    if (typeof userId !== 'number') {
+    if (typeof userId !== 'string') {
       throw new UnauthorizedException('User not authenticated');
     }
 
@@ -311,6 +420,15 @@ export class BookController {
       wishlistItemId,
       destinationWishlistId,
       userId,
+      this.getAccessToken(req),
     );
+  }
+
+  private getAccessToken(req: AuthenticatedRequest): string {
+    const authorization = req.headers.authorization;
+    if (typeof authorization !== 'string' || !authorization.startsWith('Bearer ')) {
+      throw new UnauthorizedException('Missing Bearer token');
+    }
+    return authorization.slice(7).trim();
   }
 }
