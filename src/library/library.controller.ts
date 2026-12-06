@@ -12,13 +12,21 @@ import {
   UploadedFile,
   UseInterceptors,
   Req,
+  UnauthorizedException,
+  ParseIntPipe,
 } from '@nestjs/common';
+import type { Request } from 'express';
+import type { User as SupabaseUser } from '@supabase/supabase-js';
 import { LibraryService } from './library.service';
+import type { LibraryUpdateInput } from './library.service';
 import { Library } from '../models/library.model';
 import { AuthGuard } from 'src/auth/auth.guard';
+import { SupabaseAuthGuard } from 'src/auth/supabase-auth.guard';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { ImageFactory } from 'src/cloudinary/image.factory';
 import { BookBatchRequestDto } from 'src/dto/CreateBookInputDto';
+
+type SupabaseAuthenticatedRequest = Request & { user: SupabaseUser };
 
 @Controller('library')
 export class LibraryController {
@@ -47,10 +55,13 @@ export class LibraryController {
     return this.libraryService.getLibraryByName(name);
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Get(':id')
-  findOne(@Param('id') userId: string) {
-    return this.libraryService.getLibrary(+userId);
+  findOne(
+    @Param('id') userId: string,
+    @Req() req: SupabaseAuthenticatedRequest,
+  ) {
+    return this.libraryService.getLibrary(userId, this.getAccessToken(req));
   }
 
   @UseGuards(AuthGuard)
@@ -65,10 +76,19 @@ export class LibraryController {
     return this.libraryService.getLibrariesRequests(+libraryId);
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Put(':id/edit')
-  update(@Param('id') id: string, @Body() updateLibrary: Partial<Library>) {
-    return this.libraryService.update(id, updateLibrary);
+  update(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() updateLibrary: LibraryUpdateInput,
+    @Req() req: SupabaseAuthenticatedRequest,
+  ) {
+    return this.libraryService.update(
+      id,
+      req.user.id,
+      this.getAccessToken(req),
+      updateLibrary,
+    );
   }
 
   @UseGuards(AuthGuard)
@@ -121,15 +141,31 @@ export class LibraryController {
     return updatedLibrary;
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Post(':libraryId/batch-create')
   async batchCreateBooks(
-    @Req() req: any,
+    @Req() req: SupabaseAuthenticatedRequest,
     @Param('libraryId') libraryId: number,
     @Body() requestData: BookBatchRequestDto,
   ) {
-    const userId = req.user.id;
+    const userId: string = req.user.id;
     const incomingBookList = requestData['booklist'];
-    return this.libraryService.processBookBatchWithReport(userId, libraryId, incomingBookList);
+    return this.libraryService.processBookBatchWithReport(
+      userId,
+      libraryId,
+      incomingBookList,
+      this.getAccessToken(req),
+    );
+  }
+
+  private getAccessToken(req: SupabaseAuthenticatedRequest): string {
+    const authorization = req.headers.authorization;
+    if (
+      typeof authorization !== 'string' ||
+      !authorization.startsWith('Bearer ')
+    ) {
+      throw new UnauthorizedException('Missing Bearer token');
+    }
+    return authorization.slice(7).trim();
   }
 }

@@ -12,6 +12,7 @@ import { LibraryBook } from '../models/library-book.model';
 import { ImageFactory } from 'src/cloudinary/image.factory';
 import { CloudinaryService } from 'src/cloudinary/cloudinary.service';
 import { BookModule } from 'src/book/book.module';
+import { SupabaseAuthModule } from 'src/auth/supabase-auth.module';
 
 @Module({
   imports: [
@@ -20,6 +21,7 @@ import { BookModule } from 'src/book/book.module';
       secret: jwtConstants.secret,
     }),
     BookModule,
+    SupabaseAuthModule,
   ],
   controllers: [LibraryController],
   providers: [LibraryService, ImageFactory, CloudinaryService],

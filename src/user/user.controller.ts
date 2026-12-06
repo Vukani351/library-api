@@ -23,6 +23,7 @@ import { SupabaseAuthService } from 'src/auth/supabase-auth.service';
 import {
   ForgotPasswordDto,
   LoginUserDto,
+  RefreshSessionDto,
   RegisterUserDto,
   ResetPasswordDto,
   UpdateProfileDto,
@@ -47,6 +48,12 @@ export class UserController {
   @Post('login')
   login(@Body() body: LoginUserDto) {
     return this.authService.login(body.email, body.password);
+  }
+
+  @HttpCode(HttpStatus.OK)
+  @Post('refresh')
+  refreshSession(@Body() body: RefreshSessionDto) {
+    return this.authService.refreshSession(body.refreshToken);
   }
 
   @HttpCode(HttpStatus.OK)

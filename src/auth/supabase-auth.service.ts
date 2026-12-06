@@ -5,8 +5,10 @@ import {
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
+import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import type { Database } from 'src/database/supabase.types';
 
 export type ProfileUpdateData = {
   name?: string;
@@ -17,9 +19,10 @@ export type ProfileUpdateData = {
 
 @Injectable()
 export class SupabaseAuthService {
-  private readonly supabase: SupabaseClient;
+  private readonly supabase: SupabaseClient<Database>;
   private readonly url: string;
   private readonly key: string;
+  private readonly logger = new Logger(SupabaseAuthService.name);
 
   constructor(private readonly configService: ConfigService) {
     const url = this.configService.get<string>('VITE_SUPABASE_URL');
@@ -32,7 +35,7 @@ export class SupabaseAuthService {
     this.url = url;
     this.key = key;
 
-    this.supabase = createClient(url, key, {
+    this.supabase = createClient<Database>(url, key, {
       auth: {
         autoRefreshToken: false,
         persistSession: false,
@@ -41,54 +44,96 @@ export class SupabaseAuthService {
   }
 
   async register(email: string, password: string, name?: string) {
+  this.logger.log('Supabase signup started');
+
+  try {
     const { data, error } = await this.supabase.auth.signUp({
       email,
       password,
-      options: {
-        data: name ? { name } : undefined,
-      },
+      options: { data: name ? { name } : undefined },
     });
 
     if (error) {
+      this.logger.error(
+        `Supabase signup failed (status=${error.status}, code=${error.code}): ${error.message}`,
+      );
       throw new BadRequestException(error.message);
     }
 
-    return {
-      user: data.user,
-      session: data.session,
-    };
+    this.logger.log(
+      `Supabase signup succeeded (userCreated=${Boolean(data.user)}, sessionCreated=${Boolean(data.session)})`,
+    );
+
+    return { user: data.user, session: data.session };
+  } catch (error) {
+    if (error instanceof BadRequestException) {
+      throw error;
+    }
+
+    this.logger.error(
+      `Supabase signup request failed unexpectedly: ${
+        error instanceof Error ? error.message : 'Unknown error'
+      }`,
+    );
+    throw error;
   }
+}
 
   async login(email: string, password: string) {
-    const { data, error } = await this.supabase.auth.signInWithPassword({
-      email,
-      password,
-    });
+    this.logger.log('Supabase login started');
 
-    if (error || !data.user || !data.session) {
-      throw new UnauthorizedException(
-        error?.message || 'Login did not return an authenticated session',
+    try {
+      const { data, error } = await this.supabase.auth.signInWithPassword({
+        email,
+        password,
+      });
+
+      if (error || !data.user || !data.session) {
+        const message =
+          error?.message || 'Login did not return an authenticated session';
+        this.logger.warn(`Supabase login failed: ${message}`);
+        throw new UnauthorizedException(message);
+      }
+
+      const { data: profile, error: profileError } =
+        await this.createUserClient(data.session.access_token)
+          .from('profiles')
+          .select('*, name:display_name, thumbnail:avatar_url')
+          .eq('id', data.user.id)
+          .maybeSingle();
+
+      if (profileError) {
+        this.logger.error(
+          `Supabase login profile lookup failed: ${profileError.message}`,
+        );
+        throw new InternalServerErrorException(
+          `Failed to retrieve user profile: ${profileError.message}`,
+        );
+      }
+
+      this.logger.log(
+        `Supabase login succeeded (profileFound=${Boolean(profile)})`,
       );
-    }
 
-    const { data: profile, error: profileError } = await this.createUserClient(
-      data.session.access_token,
-    )
-      .from('profile')
-      .select('*')
-      .eq('id', data.user.id)
-      .maybeSingle();
+      return {
+        session: data.session,
+        profile,
+      };
+    } catch (error) {
+      if (
+        error instanceof UnauthorizedException ||
+        error instanceof InternalServerErrorException
+      ) {
+        throw error;
+      }
 
-    if (profileError) {
-      throw new InternalServerErrorException(
-        `Failed to retrieve user profile: ${profileError.message}`,
+      this.logger.error(
+        `Supabase login request failed unexpectedly: ${
+          error instanceof Error ? error.message : 'Unknown error'
+        }`,
       );
+      throw error;
     }
-
-    return {
-      session: data.session,
-      profile,
-    };
   }
 
   async verifyToken(accessToken: string) {
@@ -101,10 +146,53 @@ export class SupabaseAuthService {
     return data.user;
   }
 
+  async refreshSession(refreshToken: string) {
+    this.logger.log('Supabase session refresh started');
+
+    try {
+      const { data, error } = await this.supabase.auth.refreshSession({
+        refresh_token: refreshToken,
+      });
+
+      if (error || !data.session || !data.user) {
+        this.logger.warn(
+          `Supabase session refresh failed (status=${error?.status}, code=${error?.code}): ${
+            error?.message ?? 'No refreshed session returned'
+          }`,
+        );
+        throw new UnauthorizedException(
+          'Refresh token is invalid or expired; please sign in again',
+        );
+      }
+
+      this.logger.log('Supabase session refresh succeeded');
+      return { user: data.user, session: data.session };
+    } catch (error) {
+      if (error instanceof UnauthorizedException) {
+        throw error;
+      }
+
+      this.logger.error(
+        `Supabase session refresh request failed unexpectedly: ${
+          error instanceof Error ? error.message : 'Unknown error'
+        }`,
+      );
+      throw error;
+    }
+  }
+
+  createAuthenticatedClient(
+    accessToken: string,
+  ): SupabaseClient<Database> {
+    return this.createUserClient(accessToken);
+  }
+
   async getProfile(userId: string, accessToken: string) {
     const { data: profile, error } = await this.createUserClient(accessToken)
-      .from('profile')
-      .select('id, name, email, status, address, thumbnail')
+      .from('profiles')
+      .select(
+        'id, name:display_name, email, status, address, thumbnail:avatar_url',
+      )
       .eq('id', userId)
       .maybeSingle();
 
@@ -123,8 +211,10 @@ export class SupabaseAuthService {
 
   async getAllProfiles(accessToken: string) {
     const { data: profiles, error } = await this.createUserClient(accessToken)
-      .from('profile')
-      .select('id, name, email, status, address, thumbnail');
+      .from('profiles')
+      .select(
+        'id, name:display_name, email, status, address, thumbnail:avatar_url',
+      );
 
     if (error) {
       throw new InternalServerErrorException(
@@ -140,11 +230,15 @@ export class SupabaseAuthService {
     accessToken: string,
     updateData: ProfileUpdateData,
   ) {
-    const updates: ProfileUpdateData = {};
-    for (const field of ['name', 'status', 'address'] as const) {
-      if (updateData[field] !== undefined) {
-        updates[field] = updateData[field];
-      }
+    const updates: Database['public']['Tables']['profiles']['Update'] = {};
+    if (updateData.name !== undefined) {
+      updates.display_name = updateData.name;
+    }
+    if (updateData.status !== undefined) {
+      updates.status = updateData.status;
+    }
+    if (updateData.address !== undefined) {
+      updates.address = updateData.address;
     }
 
     if (updateData.email !== undefined) {
@@ -160,10 +254,12 @@ export class SupabaseAuthService {
     }
 
     const { data: profile, error } = await this.createUserClient(accessToken)
-      .from('profile')
+      .from('profiles')
       .update(updates)
       .eq('id', userId)
-      .select('id, name, email, status, address, thumbnail')
+      .select(
+        'id, name:display_name, email, status, address, thumbnail:avatar_url',
+      )
       .maybeSingle();
 
     if (error) {
@@ -185,10 +281,10 @@ export class SupabaseAuthService {
     thumbnailUrl: string,
   ) {
     const { data: profile, error } = await this.createUserClient(accessToken)
-      .from('profile')
-      .update({ thumbnail: thumbnailUrl })
+      .from('profiles')
+      .update({ avatar_url: thumbnailUrl })
       .eq('id', userId)
-      .select()
+      .select('id, avatar_url')
       .maybeSingle();
 
     if (error) {
@@ -238,8 +334,8 @@ export class SupabaseAuthService {
     return (await response.json()) as { email: string };
   }
 
-  private createUserClient(accessToken: string): SupabaseClient {
-    return createClient(this.url, this.key, {
+  private createUserClient(accessToken: string): SupabaseClient<Database> {
+    return createClient<Database>(this.url, this.key, {
       auth: {
         autoRefreshToken: false,
         persistSession: false,

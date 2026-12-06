@@ -1,4 +1,9 @@
-import { Injectable, NotFoundException, InternalServerErrorException, Logger } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  InternalServerErrorException,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectConnection } from '@nestjs/sequelize';
 import { InjectModel } from '@nestjs/sequelize';
 import { Library } from '../models/library.model';
@@ -9,11 +14,20 @@ import { CreateBookInputDto } from 'src/dto/CreateBookInputDto';
 import { Book } from 'src/models/book.model';
 import { LibraryBook } from 'src/models/library-book.model';
 import { BookService } from 'src/book/book.service';
+import { SupabaseAuthService } from 'src/auth/supabase-auth.service';
+import type { Database } from 'src/database/supabase.types';
+
+export type LibraryUpdateInput = {
+  name?: string;
+  description?: string | null;
+  status?: string;
+  is_private?: boolean | number;
+  address?: string | null;
+  thumbnail?: string | null;
+};
 
 @Injectable()
 export class LibraryService {
-  private readonly logger = new Logger(LibraryService.name);
-
   constructor(
     @InjectModel(Library) private libraryModel: typeof Library,
     @InjectModel(Book) private readonly bookModel: typeof Book,
@@ -22,6 +36,7 @@ export class LibraryService {
     @InjectModel(LibraryAccess) private libraryAccessModel: typeof LibraryAccess,
     @InjectModel(User) private UserModel: typeof User,
     private readonly bookService: BookService,
+    private readonly supabaseAuthService: SupabaseAuthService,
   ) {}
 
   async findAll(): Promise<Library[]> {
@@ -54,52 +69,101 @@ export class LibraryService {
     }
   }
 
-  async getLibrary(userId: number): Promise<Library | any> {
-    try {
-      /* 
-       * TODO:
-       * Find a library using user id.
-       * Check if the library exists.
-       * If it does not exist, create one.
-       * Return the library list when there is more than one.
-       * User will have to pick which one from a drop down.
-      */
-      const library = await this.libraryModel.findOne({
-        where: { user_id: userId },
-      });
+  async getLibrary(userId: string, accessToken: string) {
+    const client =
+      this.supabaseAuthService.createAuthenticatedClient(accessToken);
+    const { data: library, error } = await client
+      .from('library')
+      .select('*')
+      .eq('user_id', userId)
+      .maybeSingle();
 
-      if (!library) {
-        throw new NotFoundException(`Library by the user ${userId} not found`);
-      }
-
-      // get the library requests:
-      const lib_requests = this.getUserLibraryRequests(userId);
-      const libraryClone = library ? { ...library.toJSON(), requests: lib_requests } : null;
-      return libraryClone;
-    } catch (error) {
-      const library = this.create({
-        user_id: userId,
-        name: 'Home Library',
-        description: 'My Home Library',
-      });
-
-      const lib_requests = this.getUserLibraryRequests(userId);
-      const libraryClone = library ? { ...(await library).toJSON(), requests: lib_requests } : null;
-      return libraryClone;
-      //throw new Error('Sorry, there is an issue with library by user id. Please try again.', error);
+    if (error) {
+      throw new InternalServerErrorException(
+        `Failed to retrieve user library: ${error.message}`,
+      );
     }
+
+    if (!library) {
+      throw new NotFoundException(`Library for user ${userId} not found`);
+    }
+
+    const { data: requests, error: requestsError } = await client
+      .from('library_access')
+      .select('*')
+      .eq('user_id', userId);
+
+    if (requestsError) {
+      throw new InternalServerErrorException(
+        `Failed to retrieve user library requests: ${requestsError.message}`,
+      );
+    }
+
+    return { ...library, requests };
   }
 
   async create(library: Partial<Library>): Promise<Library> {
     return this.libraryModel.create(library as Library);
   }
 
-  async update(id: string, updateData: Partial<Library>): Promise<Library> {
-    const library = await this.libraryModel.findByPk(id);
+  async update(
+    id: number,
+    userId: string,
+    accessToken: string,
+    updateData: LibraryUpdateInput,
+  ) {
+    const updates: Database['public']['Tables']['library']['Update'] = {};
+    // todo: we have to do this better.
+    if (updateData.name !== undefined) {
+      updates.name = updateData.name;
+    }
+    if (updateData.description !== undefined) {
+      updates.description = updateData.description;
+    }
+    if (updateData.status !== undefined) {
+      updates.status = updateData.status;
+    }
+    if (updateData.is_private !== undefined) {
+      const isPrivate =
+        typeof updateData.is_private === 'boolean'
+          ? Number(updateData.is_private)
+          : updateData.is_private;
+      if (isPrivate !== 0 && isPrivate !== 1) {
+        throw new BadRequestException('is_private must be true, false, 0, or 1');
+      }
+      updates.is_private = isPrivate;
+    }
+    if (updateData.address !== undefined) {
+      updates.address = updateData.address;
+    }
+    if (updateData.thumbnail !== undefined) {
+      updates.thumbnail = updateData.thumbnail;
+    }
+
+    if (Object.keys(updates).length === 0) {
+      throw new BadRequestException('At least one library field is required');
+    }
+
+    const { data: library, error } = await this.supabaseAuthService
+      .createAuthenticatedClient(accessToken)
+      .from('library')
+      .update(updates)
+      .eq('id', id)
+      .eq('user_id', userId)
+      .select('*')
+      .maybeSingle();
+
+    if (error) {
+      throw new InternalServerErrorException(
+        `Failed to update library: ${error.message}`,
+      );
+    }
+
     if (!library) {
       throw new NotFoundException(`Library with id ${id} not found`);
     }
-    return library.update(updateData);
+
+    return library;
   }
 
   async remove(id: number): Promise<void> {
@@ -273,81 +337,18 @@ export class LibraryService {
       return null
     }
   }
-  /**
-   * Process batch book import with find-or-create logic
-   * - Finds or creates catalog books based on ISBN or normalized title+author
-   * - Creates library_book copies for each book in the library
-   * - Derives library_id and owner_id from request context (not from payload)
-   * - Uses savepoints to allow partial success if one insert fails
-   */
+  /** Process a Supabase book batch, retaining per-item success and failure results. */
   async processBookBatchWithReport(
-    userId: number,
+    userId: string,
     libraryId: number,
     bookInputList: CreateBookInputDto[],
+    accessToken: string,
   ) {
-    const libraryData = await this.fetchLibraryData(libraryId);
-    if (libraryData.user_id !== userId) {
-      throw new NotFoundException('You do not own this library.');
-    }
-
-    const failureList: { bookTitle?: string; error: string; data: CreateBookInputDto }[] = [];
-    const successfulInsertions: LibraryBook[] = [];
-
-    return this.sequelize.transaction(async (t) => {
-      this.logger.log(`Starting transaction for batch of ${bookInputList.length} books.`);
-
-      for (const bookInput of bookInputList) {
-        const savepointId = `sp_${Date.now()}_${Math.random().toString(36).substring(7)}`;
-        try {
-          // Create savepoint for partial success
-          await this.sequelize.query(`SAVEPOINT ${savepointId}`, { transaction: t });
-          // Use BookService's find-or-create logic
-          const libraryBook = await this.bookService.create({
-            title: bookInput.title,
-            author: bookInput.author,
-            isbn: bookInput.isbn || null,
-            thumbnail: bookInput.thumbnail || null,
-            description: bookInput.description || null,
-            // Override payload values with context values for security
-            library_id: libraryId,
-            owner_id: userId,
-            status: bookInput.status || 'active',
-            is_private: bookInput.is_private ?? false,
-            borrower_id: null,
-            return_by_date: bookInput.return_by_date || null,
-            borrowed_at: new Date(),
-          });
-          successfulInsertions.push(libraryBook);
-        } catch (error) {
-          this.logger.error(`Failed to insert book: ${bookInput.title}`, error);
-
-          failureList.push({
-            bookTitle: bookInput.title,
-            error: error instanceof Error ? error.message : 'Unknown database error',
-            data: bookInput,
-          });
-
-          // Rollback to savepoint on error, but continue processing
-          try {
-            await this.sequelize.query(`ROLLBACK TO SAVEPOINT ${savepointId}`, { transaction: t });
-          } catch (e) {
-            this.logger.warn('Savepoint rollback failed, continuing', e);
-          }
-        }
-      }
-
-      this.logger.log(`Processed ${bookInputList.length} total. ${successfulInsertions.length} success, ${failureList.length} failure.`);
-
-      return {
-        message: `Batch process completed. ${failureList.length} failure(s) occurred.`,
-        summary: {
-          totalProcessed: bookInputList.length,
-          successCount: successfulInsertions.length,
-          failureCount: failureList.length,
-        },
-        failures: failureList,
-        inserted: successfulInsertions,
-      };
-    });
+    return this.bookService.createBatch(
+      userId,
+      libraryId,
+      bookInputList,
+      accessToken,
+    );
   }
 }

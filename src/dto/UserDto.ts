@@ -28,6 +28,12 @@ export class LoginUserDto {
   password!: string;
 }
 
+export class RefreshSessionDto {
+  @IsString()
+  @IsNotEmpty()
+  refreshToken!: string;
+}
+
 export class ForgotPasswordDto {
   @IsEmail()
   email!: string;
