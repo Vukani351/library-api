@@ -3,16 +3,10 @@ import {
   Injectable,
   InternalServerErrorException,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
-import { InjectConnection } from '@nestjs/sequelize';
-import { InjectModel } from '@nestjs/sequelize';
 import { Library } from '../models/library.model';
-import { LibraryAccess } from 'src/models/library-access.model';
-import { User } from 'src/models/user.model';
-import { Op, Sequelize } from 'sequelize';
 import { CreateBookInputDto } from 'src/dto/CreateBookInputDto';
-import { Book } from 'src/models/book.model';
-import { LibraryBook } from 'src/models/library-book.model';
 import { BookService } from 'src/book/book.service';
 import { SupabaseAuthService } from 'src/auth/supabase-auth.service';
 import type { Database } from 'src/database/supabase.types';
@@ -29,44 +23,16 @@ export type LibraryUpdateInput = {
 @Injectable()
 export class LibraryService {
   constructor(
-    @InjectModel(Library) private libraryModel: typeof Library,
-    @InjectModel(Book) private readonly bookModel: typeof Book,
-    @InjectModel(LibraryBook) private readonly libraryBookModel: typeof LibraryBook,
-    @InjectConnection() private readonly sequelize: Sequelize,
-    @InjectModel(LibraryAccess) private libraryAccessModel: typeof LibraryAccess,
-    @InjectModel(User) private UserModel: typeof User,
     private readonly bookService: BookService,
     private readonly supabaseAuthService: SupabaseAuthService,
   ) {}
 
   async findAll(): Promise<Library[]> {
-    return this.libraryModel.findAll();
+    return this.databaseAccessUnavailable();
   }
 
   async getLibraryByName(name: string): Promise<Library[]> {
-    try {
-      /* todo:
-      * Find a library by its name
-      * add logic to also search by name
-      */
-      const libraries = await this.libraryModel.findAll({
-        where: {
-          name: {
-            [Op.like]: `%${name}%`,
-          },
-        },
-      });
-
-      if (libraries.length === 0) {
-        throw new NotFoundException(`Library with a name like "${name}" not found`);
-      }
-
-      return libraries;
-    } catch (error) {
-      console.error('Error in getLibraryByName:', error);
-      console.error('Sorry, there is an issue with library by name. ');
-      throw error;
-    }
+    return this.databaseAccessUnavailable();
   }
 
   async getLibrary(userId: string, accessToken: string) {
@@ -103,7 +69,7 @@ export class LibraryService {
   }
 
   async create(library: Partial<Library>): Promise<Library> {
-    return this.libraryModel.create(library as Library);
+    return this.databaseAccessUnavailable();
   }
 
   async update(
@@ -167,52 +133,15 @@ export class LibraryService {
   }
 
   async remove(id: number): Promise<void> {
-    const library = await this.libraryModel.findByPk(id);
-    if (!library) {
-      throw new NotFoundException(`Library with id ${id} not found`);
-    }
-    await library.destroy();
+    return this.databaseAccessUnavailable();
   }
 
   async requestAccess(userId: number, libraryId: number) {
-    const libraryDetails = await this.fetchLibraryData(libraryId);
-
-    const existingRequest = await this.libraryAccessModel.findOne({
-      where: { user_id: userId, library_id: libraryId },
-    });
-
-    if (existingRequest) {
-      return existingRequest;
-    }
-    return this.libraryAccessModel.create({
-      user_id: userId,
-      library_id: libraryId,
-      owner_id: libraryDetails.user_id,
-      status: 'pending',
-      requested_at: new Date(),
-    });
+    return this.databaseAccessUnavailable();
   }
 
   async approveAccess(requestId: number, response: string) {
-    if (response === "" || !response) {
-      throw new Error('Response is required.');
-    }
-    if (!requestId) {
-      throw new Error('Request ID is required.');
-    }
-    const accessRequest = await this.libraryAccessModel.findByPk(requestId);
-    if (!accessRequest) {
-      throw new NotFoundException('Library Request Access does not exist.');
-    }
-
-    await this.libraryAccessModel.update(
-      {
-        status: response == 'approved' ? 'approved' : 'rejected',
-        approved_at: new Date()
-      },
-      { where: { id: requestId } },
-    );
-    return this.libraryAccessModel.findByPk(requestId);
+    return this.databaseAccessUnavailable();
   }
 
   /*
@@ -224,29 +153,7 @@ export class LibraryService {
   */
 
   async getLibrariesRequests(libraryId: number) {
-    try {
-      const requestedLibraries = await this.libraryAccessModel.findAll({
-        where: { library_id: libraryId },
-      });
-
-      const libraryRequests = await Promise.all(
-        requestedLibraries.map(async (library) => {
-          const libJson = library.toJSON();
-
-          const libraryDetails = await this.fetchLibraryData(libJson.library_id);
-
-          const { name, email } = await this.getUserById(libJson.user_id).then((data) => {
-            return data.toJSON();
-          });
-
-          return { ...libJson, ...{ name, email } };
-        })
-      );
-
-      return libraryRequests;
-    } catch (error) {
-      throw error;
-    }
+    return this.databaseAccessUnavailable();
   }
 
   /*
@@ -255,87 +162,11 @@ export class LibraryService {
   * should return list of library requests, approved and denied.
   */
   async getUserLibraryRequests(userId: number): Promise<any[]> {
-    try {
-      const access = await this.libraryAccessModel.findAll({
-        where: { user_id: userId },
-      });
-
-      if (!access || access.length === 0) {
-        console.warn(`No library requests found for user with ID ${userId}`);
-      }
-
-      const libraryRequests = await Promise.all(
-        access.map(async (library) => {
-          const libraryJson = library.toJSON();
-
-          // Validate that library_id exists
-          if (!libraryJson.library_id) {
-            console.error(`Invalid library_id for access record:`, libraryJson);
-            throw new Error(`Invalid library_id for access record with ID ${libraryJson.id}`);
-          }
-
-          const libraryDetails = await this.fetchLibraryData(libraryJson.library_id);
-
-          const userData = await this.getUserById(libraryDetails.user_id);
-          const userJson = userData.toJSON();
-
-          const extendedLibrary = {
-            ...libraryJson,
-            library_name: libraryDetails.name,
-            thumbnail: libraryDetails.thumbnail,
-            owner_thumbnail: userJson?.thumbnail,
-            owner_name: userJson.name,
-            owner_email: userJson.email,
-          };
-
-          return extendedLibrary;
-        })
-      );
-
-      return libraryRequests;
-    } catch (error) {
-      console.error(error);
-      return [];
-    }
-  }
-
-  private async fetchLibraryData(libraryId: number): Promise<any> {
-    const libraryData = await this.libraryModel.findOne({
-      where: { id: libraryId },
-    });
-
-    if (!libraryData) {
-      console.error(`Library not found for ID: ${libraryId}`);
-      throw new NotFoundException(`Library with ID ${libraryId} not found`);
-    }
-
-    return libraryData.toJSON();
-  }
-  async getUserById(id: number): Promise<User> {
-    const user = (await this.UserModel.findByPk(id)) as User;
-    if (!user) {
-      throw new NotFoundException(`User with id ${id} not found`);
-    }
-    return user;
+    return this.databaseAccessUnavailable();
   }
 
   async updateLibraryThumbnail(libraryId: number, imageUrl: string): Promise<Library | null> {
-    try {
-      const library = await this.libraryModel.findByPk(libraryId);
-      if (!library) {
-        throw new NotFoundException(`Library with id ${libraryId} not found`);
-      }
-
-      await this.libraryModel.update(
-        { thumbnail: imageUrl },
-        { where: { id: libraryId } }
-      );
-
-      return await this.libraryModel.findByPk(libraryId);
-    } catch (error) {
-      console.error('Failed to update library thumbnail:\n', error);
-      return null
-    }
+    return this.databaseAccessUnavailable();
   }
   /** Process a Supabase book batch, retaining per-item success and failure results. */
   async processBookBatchWithReport(
@@ -349,6 +180,12 @@ export class LibraryService {
       libraryId,
       bookInputList,
       accessToken,
+    );
+  }
+
+  private databaseAccessUnavailable(): never {
+    throw new ServiceUnavailableException(
+      'This endpoint is unavailable until its data access is migrated to Supabase',
     );
   }
 }
