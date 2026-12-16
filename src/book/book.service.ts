@@ -20,6 +20,7 @@ import type {
 } from 'src/database/supabase.types';
 import type { Database } from 'src/database/supabase.types';
 import type { CreateBookInputDto } from 'src/dto/CreateBookInputDto';
+import pino from 'pino';
 
 type HandoverStatus = 'pending' | 'approved' | 'rejected';
 type HandoverType = 'return' | 'borrow';
@@ -57,8 +58,60 @@ export type BookUpdateData = Partial<
   >
 >;
 
+function logBookOperation(
+  _target: object,
+  propertyKey: string | symbol,
+  descriptor: PropertyDescriptor,
+) {
+  const method = descriptor.value as (...args: unknown[]) => Promise<unknown>;
+
+  descriptor.value = async function (
+    this: { logger: ReturnType<typeof pino> },
+    ...args: unknown[]
+  ) {
+    const functionName = String(propertyKey);
+    const startedAt = Date.now();
+    this.logger.info(
+      {
+        event: 'book.service.operation.started',
+        function: functionName,
+      },
+      'Book service operation started',
+    );
+
+    try {
+      const result = await Reflect.apply(method, this, args);
+      this.logger.info(
+        {
+          event: 'book.service.operation.succeeded',
+          function: functionName,
+          durationMs: Date.now() - startedAt,
+        },
+        'Book service operation succeeded',
+      );
+      return result;
+    } catch (error) {
+      this.logger.error(
+        {
+          event: 'book.service.operation.failed',
+          function: functionName,
+          durationMs: Date.now() - startedAt,
+          err: error,
+        },
+        'Book service operation failed',
+      );
+      throw error;
+    }
+  };
+}
+
 @Injectable()
 export class BookService {
+  private readonly logger = pino({
+    name: BookService.name,
+    level: process.env.LOG_LEVEL || 'info',
+  });
+
   constructor(private readonly supabaseAuthService: SupabaseAuthService) {}
 
   private client(accessToken: string): SupabaseClient<Database> {
@@ -176,6 +229,7 @@ export class BookService {
     }));
   }
 
+  @logBookOperation
   async createWishlist(
     userId: string,
     wishlistData: CreateWishlistDto,
@@ -250,6 +304,7 @@ export class BookService {
     return { wishlist, wishlist_book: createdBooks ?? [] };
   }
 
+  @logBookOperation
   async createWishlistBook(
     wishlistId: number,
     userId: string,
@@ -290,6 +345,7 @@ export class BookService {
     return item;
   }
 
+  @logBookOperation
   async getWishlist(
     wishlistId: number,
     userId: string,
@@ -301,6 +357,7 @@ export class BookService {
     return wishlistWithBooks;
   }
 
+  @logBookOperation
   async updateWishlist(
     wishlistId: number,
     userId: string,
@@ -330,6 +387,7 @@ export class BookService {
     return wishlist;
   }
 
+  @logBookOperation
   async deactivateWishlist(
     wishlistId: number,
     userId: string,
@@ -354,6 +412,7 @@ export class BookService {
     return wishlist;
   }
 
+  @logBookOperation
   async getWishlists(userId: string, accessToken: string) {
     const client = this.client(accessToken);
     const { data: wishlists, error } = await client
@@ -367,6 +426,7 @@ export class BookService {
     return this.addWishlistBooks(client, wishlists ?? []);
   }
 
+  @logBookOperation
   async deleteWishlistItem(
     wishlistId: number,
     wishlistItemId: number,
@@ -392,6 +452,7 @@ export class BookService {
     return item;
   }
 
+  @logBookOperation
   async updateWishlistItem(
     wishlistId: number,
     wishlistItemId: number,
@@ -453,6 +514,7 @@ export class BookService {
     return updatedItem;
   }
 
+  @logBookOperation
   async libraryCollection(
     libraryId: number,
     userId: string,
@@ -502,10 +564,12 @@ export class BookService {
     return books ?? [];
   }
 
+  @logBookOperation
   async getById(bookId: number, accessToken: string) {
     return this.getBook(this.client(accessToken), bookId);
   }
 
+  @logBookOperation
   async create(bookData: BookCreateData, accessToken: string): Promise<BookRow> {
     const client = this.client(accessToken);
     const { data: library, error: libraryError } = await client
@@ -550,6 +614,7 @@ export class BookService {
     return book;
   }
 
+  @logBookOperation
   async createBatch(
     userId: string,
     libraryId: number,
@@ -599,6 +664,7 @@ export class BookService {
     };
   }
 
+  @logBookOperation
   async updateBook(
     bookId: number,
     updateData: BookUpdateData,
@@ -656,6 +722,7 @@ export class BookService {
     return updatedBook;
   }
 
+  @logBookOperation
   async requestBorrow(
     bookId: number,
     borrowerId: string,
@@ -712,6 +779,7 @@ export class BookService {
     return request;
   }
 
+  @logBookOperation
   async respondToBorrow(
     requestId: number,
     response: 'approved' | 'rejected',
@@ -771,6 +839,7 @@ export class BookService {
     return updatedRequest;
   }
 
+  @logBookOperation
   async getBorrowRequests(ownerId: string, accessToken: string) {
     const client = this.client(accessToken);
     const { data: requests, error } = await client
@@ -805,6 +874,7 @@ export class BookService {
     }));
   }
 
+  @logBookOperation
   async getLibraryBorrowRequests(
     bookId: number,
     ownerId: string,
@@ -830,7 +900,7 @@ export class BookService {
     const { data: profiles, error: profilesError } = borrowerIds.length
       ? await client
           .from('profiles')
-          .select('id, name:display_name, email')
+          .select('id, name:display_name')
           .in('id', borrowerIds)
       : { data: [], error: null };
 
@@ -845,10 +915,10 @@ export class BookService {
     return (requests ?? []).map((request) => ({
       ...request,
       name: profilesById.get(request.borrower_id)?.name ?? null,
-      email: profilesById.get(request.borrower_id)?.email ?? null,
     }));
   }
 
+  @logBookOperation
   async updateThumbnail(
     bookId: number,
     thumbnail: string,
@@ -874,6 +944,7 @@ export class BookService {
     return book;
   }
 
+  @logBookOperation
   async borrowedBooks(
     borrowerId: string,
     userId: string,
@@ -894,6 +965,7 @@ export class BookService {
     return books ?? [];
   }
 
+  @logBookOperation
   async createBookHandover(
     handoverDetails: {
       library_book_id: number;
@@ -983,6 +1055,7 @@ export class BookService {
     return { ...handover, library_book_id: handover.book_id };
   }
 
+  @logBookOperation
   async getBookHandoverByBookId(
     bookId: number,
     userId: string,
