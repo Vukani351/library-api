@@ -115,7 +115,7 @@ export interface Database {
         {
           id: string;
           display_name: string | null;
-          email: string | null;
+          phone: string | null;
           status: string;
           address: string | null;
           avatar_url: string | null;

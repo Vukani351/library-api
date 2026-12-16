@@ -2,16 +2,19 @@ import {
   CanActivate,
   ExecutionContext,
   Injectable,
-  Logger,
   UnauthorizedException,
 } from '@nestjs/common';
 import type { Request } from 'express';
 import type { User as SupabaseUser } from '@supabase/supabase-js';
+import pino from 'pino';
 import { SupabaseAuthService } from './supabase-auth.service';
 
 @Injectable()
 export class SupabaseAuthGuard implements CanActivate {
-  private readonly logger = new Logger(SupabaseAuthGuard.name);
+  private readonly logger = pino({
+    name: SupabaseAuthGuard.name,
+    level: process.env.LOG_LEVEL || 'info',
+  });
 
   constructor(private readonly authService: SupabaseAuthService) {}
 
@@ -24,7 +27,14 @@ export class SupabaseAuthGuard implements CanActivate {
 
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
       this.logger.warn(
-        `Supabase authentication rejected for ${endpoint}: missing Bearer token`,
+        {
+          event: 'auth.guard.rejected',
+          function: 'canActivate',
+          guard: 'supabase',
+          endpoint,
+          reason: 'missing_bearer_token',
+        },
+        'Request authentication rejected',
       );
       throw new UnauthorizedException('Missing Bearer token');
     }
@@ -34,13 +44,28 @@ export class SupabaseAuthGuard implements CanActivate {
       request.user = await this.authService.verifyToken(token);
     } catch (error) {
       this.logger.warn(
-        `Supabase authentication rejected for ${endpoint}: ${
-          error instanceof Error ? error.message : 'Unknown authentication error'
-        }`,
+        {
+          event: 'auth.guard.rejected',
+          function: 'canActivate',
+          guard: 'supabase',
+          endpoint,
+          err: error,
+        },
+        'Request authentication rejected',
       );
       throw error;
     }
 
+    this.logger.info(
+      {
+        event: 'auth.guard.accepted',
+        function: 'canActivate',
+        guard: 'supabase',
+        endpoint,
+        userId: request.user.id,
+      },
+      'Request authenticated',
+    );
     return true;
   }
 }

@@ -5,9 +5,9 @@ import {
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
-import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import pino from 'pino';
 import type { Database } from 'src/database/supabase.types';
 
 export type ProfileUpdateData = {
@@ -22,7 +22,10 @@ export class SupabaseAuthService {
   private readonly supabase: SupabaseClient<Database>;
   private readonly url: string;
   private readonly key: string;
-  private readonly logger = new Logger(SupabaseAuthService.name);
+  private readonly logger = pino({
+    name: SupabaseAuthService.name,
+    level: process.env.LOG_LEVEL || 'info',
+  });
 
   constructor(private readonly configService: ConfigService) {
     const url = this.configService.get<string>('VITE_SUPABASE_URL');
@@ -44,43 +47,55 @@ export class SupabaseAuthService {
   }
 
   async register(email: string, password: string, name?: string) {
-  this.logger.log('Supabase signup started');
+    this.logger.info({ event: 'auth.signup.started', email }, 'Signup started');
 
-  try {
-    const { data, error } = await this.supabase.auth.signUp({
-      email,
-      password,
-      options: { data: name ? { name } : undefined },
-    });
+    try {
+      const { data, error } = await this.supabase.auth.signUp({
+        email,
+        password,
+        options: { data: name ? { name } : undefined },
+      });
 
-    if (error) {
-      this.logger.error(
-        `Supabase signup failed (status=${error.status}, code=${error.code}): ${error.message}`,
+      if (error) {
+        this.logger.warn(
+          {
+            event: 'auth.signup.failed',
+            email,
+            status: error.status,
+            code: error.code,
+            err: error.message,
+          },
+          'Supabase signup failed',
+        );
+        throw new BadRequestException(error.message);
+      }
+
+      this.logger.info(
+        {
+          event: 'auth.signup.succeeded',
+          email,
+          userCreated: Boolean(data.user),
+          sessionCreated: Boolean(data.session),
+        },
+        'Signup succeeded',
       );
-      throw new BadRequestException(error.message);
-    }
 
-    this.logger.log(
-      `Supabase signup succeeded (userCreated=${Boolean(data.user)}, sessionCreated=${Boolean(data.session)})`,
-    );
+      return { user: data.user, session: data.session };
+    } catch (error) {
+      if (error instanceof BadRequestException) {
+        throw error;
+      }
 
-    return { user: data.user, session: data.session };
-  } catch (error) {
-    if (error instanceof BadRequestException) {
+      this.logger.error(
+        { event: 'auth.signup.error', email, err: error },
+        'Unexpected signup error',
+      );
       throw error;
     }
-
-    this.logger.error(
-      `Supabase signup request failed unexpectedly: ${
-        error instanceof Error ? error.message : 'Unknown error'
-      }`,
-    );
-    throw error;
   }
-}
 
   async login(email: string, password: string) {
-    this.logger.log('Supabase login started');
+    this.logger.info({ event: 'auth.login.started', email }, 'Login started');
 
     try {
       const { data, error } = await this.supabase.auth.signInWithPassword({
@@ -91,7 +106,10 @@ export class SupabaseAuthService {
       if (error || !data.user || !data.session) {
         const message =
           error?.message || 'Login did not return an authenticated session';
-        this.logger.warn(`Supabase login failed: ${message}`);
+        this.logger.warn(
+          { event: 'auth.login.failed', email, err: message },
+          'Supabase login failed',
+        );
         throw new UnauthorizedException(message);
       }
 
@@ -104,15 +122,25 @@ export class SupabaseAuthService {
 
       if (profileError) {
         this.logger.error(
-          `Supabase login profile lookup failed: ${profileError.message}`,
+          {
+            event: 'auth.login.profile_lookup_failed',
+            email,
+            err: profileError.message,
+          },
+          'Profile lookup failed during login',
         );
         throw new InternalServerErrorException(
           `Failed to retrieve user profile: ${profileError.message}`,
         );
       }
 
-      this.logger.log(
-        `Supabase login succeeded (profileFound=${Boolean(profile)})`,
+      this.logger.info(
+        {
+          event: 'auth.login.succeeded',
+          email,
+          profileFound: Boolean(profile),
+        },
+        'Login succeeded',
       );
 
       return {
@@ -128,9 +156,8 @@ export class SupabaseAuthService {
       }
 
       this.logger.error(
-        `Supabase login request failed unexpectedly: ${
-          error instanceof Error ? error.message : 'Unknown error'
-        }`,
+        { event: 'auth.login.error', email, err: error },
+        'Unexpected login error',
       );
       throw error;
     }
@@ -140,6 +167,10 @@ export class SupabaseAuthService {
     const { data, error } = await this.supabase.auth.getUser(accessToken);
 
     if (error || !data.user) {
+      this.logger.warn(
+        { event: 'auth.token_verification.failed', err: error?.message },
+        'Supabase token verification failed',
+      );
       throw new UnauthorizedException('Invalid or expired token');
     }
 
@@ -147,7 +178,10 @@ export class SupabaseAuthService {
   }
 
   async refreshSession(refreshToken: string) {
-    this.logger.log('Supabase session refresh started');
+    this.logger.info(
+      { event: 'auth.session_refresh.started' },
+      'Session refresh started',
+    );
 
     try {
       const { data, error } = await this.supabase.auth.refreshSession({
@@ -156,16 +190,23 @@ export class SupabaseAuthService {
 
       if (error || !data.session || !data.user) {
         this.logger.warn(
-          `Supabase session refresh failed (status=${error?.status}, code=${error?.code}): ${
-            error?.message ?? 'No refreshed session returned'
-          }`,
+          {
+            event: 'auth.session_refresh.failed',
+            status: error?.status,
+            code: error?.code,
+            err: error?.message ?? 'No refreshed session returned',
+          },
+          'Session refresh failed',
         );
         throw new UnauthorizedException(
           'Refresh token is invalid or expired; please sign in again',
         );
       }
 
-      this.logger.log('Supabase session refresh succeeded');
+      this.logger.info(
+        { event: 'auth.session_refresh.succeeded' },
+        'Session refresh succeeded',
+      );
       return { user: data.user, session: data.session };
     } catch (error) {
       if (error instanceof UnauthorizedException) {
@@ -173,9 +214,8 @@ export class SupabaseAuthService {
       }
 
       this.logger.error(
-        `Supabase session refresh request failed unexpectedly: ${
-          error instanceof Error ? error.message : 'Unknown error'
-        }`,
+        { event: 'auth.session_refresh.error', err: error },
+        'Unexpected session refresh error',
       );
       throw error;
     }
@@ -191,18 +231,26 @@ export class SupabaseAuthService {
     const { data: profile, error } = await this.createUserClient(accessToken)
       .from('profiles')
       .select(
-        'id, name:display_name, email, status, address, thumbnail:avatar_url',
+        'id, name:display_name, status, address, thumbnail:avatar_url',
       )
       .eq('id', userId)
       .maybeSingle();
 
     if (error) {
+      this.logger.error(
+        { event: 'profile.get.failed', userId, err: error.message },
+        'Failed to retrieve user profile',
+      );
       throw new InternalServerErrorException(
         `Failed to retrieve user profile: ${error.message}`,
       );
     }
 
     if (!profile) {
+      this.logger.warn(
+        { event: 'profile.get.not_found', userId },
+        'User profile not found',
+      );
       throw new NotFoundException('User profile not found');
     }
 
@@ -213,10 +261,14 @@ export class SupabaseAuthService {
     const { data: profiles, error } = await this.createUserClient(accessToken)
       .from('profiles')
       .select(
-        'id, name:display_name, email, status, address, thumbnail:avatar_url',
+        'id, name:display_name, status, address, thumbnail:avatar_url',
       );
 
     if (error) {
+      this.logger.error(
+        { event: 'profile.list.failed', err: error.message },
+        'Failed to retrieve user profiles',
+      );
       throw new InternalServerErrorException(
         `Failed to retrieve user profiles: ${error.message}`,
       );
@@ -246,7 +298,7 @@ export class SupabaseAuthService {
         accessToken,
         updateData.email,
       );
-      updates.email = authUser.email;
+      updates.phone = authUser.email;
     }
 
     if (Object.keys(updates).length === 0) {
@@ -258,17 +310,25 @@ export class SupabaseAuthService {
       .update(updates)
       .eq('id', userId)
       .select(
-        'id, name:display_name, email, status, address, thumbnail:avatar_url',
+        'id, name:display_name, status, address, thumbnail:avatar_url',
       )
       .maybeSingle();
 
     if (error) {
+      this.logger.error(
+        { event: 'profile.update.failed', userId, err: error.message },
+        'Failed to update user profile',
+      );
       throw new InternalServerErrorException(
         `Failed to update user profile: ${error.message}`,
       );
     }
 
     if (!profile) {
+      this.logger.warn(
+        { event: 'profile.update.not_found', userId },
+        'User profile not found during update',
+      );
       throw new NotFoundException('User profile not found');
     }
 
@@ -288,12 +348,24 @@ export class SupabaseAuthService {
       .maybeSingle();
 
     if (error) {
+      this.logger.error(
+        {
+          event: 'profile.thumbnail_update.failed',
+          userId,
+          err: error.message,
+        },
+        'Failed to update profile thumbnail',
+      );
       throw new InternalServerErrorException(
         `Failed to update profile thumbnail: ${error.message}`,
       );
     }
 
     if (!profile) {
+      this.logger.warn(
+        { event: 'profile.thumbnail_update.not_found', userId },
+        'User profile not found during thumbnail update',
+      );
       throw new NotFoundException('User profile not found');
     }
 
@@ -319,6 +391,15 @@ export class SupabaseAuthService {
         message?: string;
         msg?: string;
       };
+
+      this.logger.warn(
+        {
+          event: 'auth.email_update.failed',
+          status: response.status,
+          err: error.message || error.msg,
+        },
+        'Supabase email update failed',
+      );
 
       if (response.status === 401) {
         throw new UnauthorizedException(
@@ -349,6 +430,10 @@ export class SupabaseAuthService {
   }
 
   async forgotPassword(email: string, redirectTo?: string) {
+    this.logger.info(
+      { event: 'auth.password_recovery.started', email },
+      'Password recovery requested',
+    );
     const defaultRedirect =
       this.configService.get<string>('PASSWORD_RESET_REDIRECT_URL') ||
       undefined;
@@ -358,9 +443,24 @@ export class SupabaseAuthService {
     });
 
     if (error) {
+      this.logger.error(
+        {
+          event: 'auth.password_recovery.failed',
+          email,
+          err: error.message,
+        },
+        'Password recovery request failed',
+      );
       throw new BadRequestException(error.message);
     }
 
+    this.logger.info(
+      {
+        event: 'auth.password_recovery.succeeded',
+        email,
+      },
+      'Password recovery request accepted',
+    );
     return {
       message: 'If an account exists for that email, a reset link has been sent.',
     };
@@ -371,6 +471,13 @@ export class SupabaseAuthService {
       await this.supabase.auth.getUser(accessToken);
 
     if (userError || !userData.user) {
+      this.logger.warn(
+        {
+          event: 'auth.password_reset.token_invalid',
+          err: userError?.message,
+        },
+        'Password reset token validation failed',
+      );
       throw new UnauthorizedException('Invalid or expired recovery token');
     }
 
@@ -393,6 +500,16 @@ export class SupabaseAuthService {
         msg?: string;
       };
 
+      this.logger.error(
+        {
+          event: 'auth.password_reset.failed',
+          userId: userData.user.id,
+          status: response.status,
+          err: error.message || error.msg,
+        },
+        'Supabase password update failed',
+      );
+
       if (response.status === 401) {
         throw new UnauthorizedException(
           error.message || error.msg || 'Invalid or expired recovery token',
@@ -404,6 +521,10 @@ export class SupabaseAuthService {
       );
     }
 
+    this.logger.info(
+      { event: 'auth.password_reset.succeeded', userId: userData.user.id },
+      'Password reset succeeded',
+    );
     return {
       message: 'Password updated successfully.',
     };

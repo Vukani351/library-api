@@ -9,6 +9,7 @@ import {
   UseGuards,
   Query,
   BadRequestException,
+  ForbiddenException,
   UploadedFile,
   UseInterceptors,
   Req,
@@ -20,7 +21,6 @@ import type { User as SupabaseUser } from '@supabase/supabase-js';
 import { LibraryService } from './library.service';
 import type { LibraryUpdateInput } from './library.service';
 import { Library } from '../models/library.model';
-import { AuthGuard } from 'src/auth/auth.guard';
 import { SupabaseAuthGuard } from 'src/auth/supabase-auth.guard';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { ImageFactory } from 'src/cloudinary/image.factory';
@@ -35,24 +35,39 @@ export class LibraryController {
     private readonly imageFactory: ImageFactory
   ) { }
 
+  @UseGuards(SupabaseAuthGuard)
   @Post('create')
-  create(@Body() library: Partial<Library>) {
-    return this.libraryService.create(library);
+  create(
+    @Body() library: Partial<Library>,
+    @Req() req: SupabaseAuthenticatedRequest,
+  ) {
+    return this.libraryService.create(
+      library,
+      req.user.id,
+      this.getAccessToken(req),
+    );
   }
 
-  // @UseGuards(AuthGuard)
-  @Get("all")
-  findAllLibraries() {
-    return this.libraryService.findAll();
+  @UseGuards(SupabaseAuthGuard)
+  @Get('all')
+  findAllLibraries(@Req() req: SupabaseAuthenticatedRequest) {
+    return this.libraryService.findAll(this.getAccessToken(req));
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Get()
-  findAll(@Query('name') name: string) {
+  findAll(
+    @Query('name') name: string,
+    @Req() req: SupabaseAuthenticatedRequest,
+  ) {
     if (!name) {
-      throw new Error('Query parameter "name" is required.');
+      throw new BadRequestException('Query parameter "name" is required.');
     }
-    return this.libraryService.getLibraryByName(name);
+    return this.libraryService.getLibraryByName(
+      name,
+      req.user.id,
+      this.getAccessToken(req),
+    );
   }
 
   @UseGuards(SupabaseAuthGuard)
@@ -61,19 +76,45 @@ export class LibraryController {
     @Param('id') userId: string,
     @Req() req: SupabaseAuthenticatedRequest,
   ) {
-    return this.libraryService.getLibrary(userId, this.getAccessToken(req));
+    if (userId !== req.user.id) {
+      throw new ForbiddenException('You can only retrieve your own library');
+    }
+
+    return this.libraryService.getLibrary(
+      req.user.id,
+      this.getAccessToken(req),
+    );
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Get('user-requests/:userId')
-  getUserLibrariesRequests(@Param('userId') userId: number) {
-    return this.libraryService.getUserLibraryRequests(userId);
+  getUserLibrariesRequests(
+    @Param('userId') userId: string,
+    @Req() req: SupabaseAuthenticatedRequest,
+  ) {
+    if (userId !== req.user.id) {
+      throw new ForbiddenException(
+        'You can only view your own library access requests',
+      );
+    }
+
+    return this.libraryService.getUserLibraryRequests(
+      req.user.id,
+      this.getAccessToken(req),
+    );
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Get('library-requests/:libraryId')
-  getLibraryRequests(@Param('libraryId') libraryId: string): any {
-    return this.libraryService.getLibrariesRequests(+libraryId);
+  getLibraryRequests(
+    @Param('libraryId', ParseIntPipe) libraryId: number,
+    @Req() req: SupabaseAuthenticatedRequest,
+  ) {
+    return this.libraryService.getLibrariesRequests(
+      libraryId,
+      req.user.id,
+      this.getAccessToken(req),
+    );
   }
 
   @UseGuards(SupabaseAuthGuard)
@@ -91,35 +132,62 @@ export class LibraryController {
     );
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Delete(':id')
-  remove(@Param('id') id: string) {
-    return this.libraryService.remove(+id);
+  remove(
+    @Param('id', ParseIntPipe) id: number,
+    @Req() req: SupabaseAuthenticatedRequest,
+  ) {
+    return this.libraryService.remove(
+      id,
+      req.user.id,
+      this.getAccessToken(req),
+    );
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Post(':libraryId/:userId/request')
   requestAccess(
-    @Param('userId') userId: number,
-    @Param('libraryId') libraryId: number,
+    @Param('userId') userId: string,
+    @Param('libraryId', ParseIntPipe) libraryId: number,
+    @Req() req: SupabaseAuthenticatedRequest,
   ) {
-    return this.libraryService.requestAccess(userId, libraryId);
+    if (userId !== req.user.id) {
+      throw new ForbiddenException(
+        'The request user ID must match the authenticated user',
+      );
+    }
+
+    return this.libraryService.requestAccess(
+      req.user.id,
+      libraryId,
+      this.getAccessToken(req),
+    );
   }
 
-  @UseGuards(AuthGuard)
+  @UseGuards(SupabaseAuthGuard)
   @Post(':requestId/response')
   async approveAccess(
-    @Param('requestId') requestId: number,
-    @Body('response') response: string) {
-    return this.libraryService.approveAccess(requestId, response);
+    @Param('requestId', ParseIntPipe) requestId: number,
+    @Body('response') response: string,
+    @Req() req: SupabaseAuthenticatedRequest,
+  ) {
+    return this.libraryService.approveAccess(
+      requestId,
+      response,
+      req.user.id,
+      this.getAccessToken(req),
+    );
   }
 
+  @UseGuards(SupabaseAuthGuard)
   @Post(':libraryId/thumbnail')
   @UseInterceptors(FileInterceptor('thumbnail'))
   async updateThumbnail(
-    @Param('libraryId') libraryId: number,
+    @Param('libraryId', ParseIntPipe) libraryId: number,
     @UploadedFile() thumbnail: Express.Multer.File,
-  ): Promise<Library> {
+    @Req() req: SupabaseAuthenticatedRequest,
+  ) {
     if (!thumbnail) {
       throw new BadRequestException('Thumbnail URL is required');
     }
@@ -134,11 +202,12 @@ export class LibraryController {
     );
 
     // Update the library's thumbnail URL in the database
-    const updatedLibrary = await this.libraryService.updateLibraryThumbnail(libraryId, publicUrl);
-    if (!updatedLibrary) {
-      throw new BadRequestException('Failed to update library thumbnail.');
-    }
-    return updatedLibrary;
+    return this.libraryService.updateLibraryThumbnail(
+      libraryId,
+      publicUrl,
+      req.user.id,
+      this.getAccessToken(req),
+    );
   }
 
   @UseGuards(SupabaseAuthGuard)
