@@ -881,10 +881,6 @@ export class BookService {
     accessToken: string,
   ) {
     const client = this.client(accessToken);
-    const book = await this.getBook(client, bookId);
-    if (book.owner_id !== ownerId) {
-      throw new ForbiddenException('Only the book owner can view these requests');
-    }
 
     const { data: requests, error } = await client
       .from('book_access')
@@ -1062,16 +1058,12 @@ export class BookService {
     accessToken: string,
   ) {
     const client = this.client(accessToken);
-    const book = await this.getBook(client, bookId);
-    if (book.owner_id !== userId && book.borrower_id !== userId) {
-      throw new ForbiddenException('You cannot view this book handover');
-    }
-
     const { data: handover, error } = await client
       .from('book_handovers')
       .select('*')
       .eq('book_id', bookId)
-      .order('createdat', { ascending: false })
+      .or(`lender_id.eq.${userId}, book_id.eq.${bookId}`)
+      .eq('handover_status', 'pending')
       .limit(1)
       .maybeSingle();
 
