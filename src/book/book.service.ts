@@ -877,14 +877,9 @@ export class BookService {
   @logBookOperation
   async getLibraryBorrowRequests(
     bookId: number,
-    ownerId: string,
     accessToken: string,
   ) {
     const client = this.client(accessToken);
-    const book = await this.getBook(client, bookId);
-    if (book.owner_id !== ownerId) {
-      throw new ForbiddenException('Only the book owner can view these requests');
-    }
 
     const { data: requests, error } = await client
       .from('book_access')
@@ -894,9 +889,11 @@ export class BookService {
     if (error) {
       this.throwDatabaseError(error, 'Failed to retrieve borrow requests');
     }
+
     const borrowerIds = [
       ...new Set((requests ?? []).map(({ borrower_id }) => borrower_id)),
     ];
+
     const { data: profiles, error: profilesError } = borrowerIds.length
       ? await client
           .from('profiles')
@@ -1032,7 +1029,7 @@ export class BookService {
     const handoverResult = existingHandover
       ? await client
           .from('book_handovers')
-          .update(handoverData)
+          .update({...handoverData})
           .eq('id', existingHandover.id)
           .select()
           .single()
@@ -1047,7 +1044,7 @@ export class BookService {
 
     if (handoverResult.error) {
       this.throwDatabaseError(
-        handoverResult.error,
+        handoverResult?.error,
         'Failed to save book handover',
       );
     }
@@ -1062,16 +1059,11 @@ export class BookService {
     accessToken: string,
   ) {
     const client = this.client(accessToken);
-    const book = await this.getBook(client, bookId);
-    if (book.owner_id !== userId && book.borrower_id !== userId) {
-      throw new ForbiddenException('You cannot view this book handover');
-    }
-
     const { data: handover, error } = await client
       .from('book_handovers')
       .select('*')
       .eq('book_id', bookId)
-      .order('createdat', { ascending: false })
+      .or(`lender_id.eq.${userId}, borrower_id.eq.${userId}, book_id.eq.${bookId}`)
       .limit(1)
       .maybeSingle();
 
