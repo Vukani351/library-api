@@ -173,7 +173,6 @@ export class BookController {
   ) {
     return this.bookService.getLibraryBorrowRequests(
       libraryBookId,
-      req.user.id,
       this.getAccessToken(req),
     );
   }

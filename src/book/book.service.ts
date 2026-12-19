@@ -877,7 +877,6 @@ export class BookService {
   @logBookOperation
   async getLibraryBorrowRequests(
     bookId: number,
-    ownerId: string,
     accessToken: string,
   ) {
     const client = this.client(accessToken);
@@ -890,9 +889,11 @@ export class BookService {
     if (error) {
       this.throwDatabaseError(error, 'Failed to retrieve borrow requests');
     }
+
     const borrowerIds = [
       ...new Set((requests ?? []).map(({ borrower_id }) => borrower_id)),
     ];
+
     const { data: profiles, error: profilesError } = borrowerIds.length
       ? await client
           .from('profiles')
@@ -1028,7 +1029,7 @@ export class BookService {
     const handoverResult = existingHandover
       ? await client
           .from('book_handovers')
-          .update(handoverData)
+          .update({...handoverData})
           .eq('id', existingHandover.id)
           .select()
           .single()
@@ -1043,7 +1044,7 @@ export class BookService {
 
     if (handoverResult.error) {
       this.throwDatabaseError(
-        handoverResult.error,
+        handoverResult?.error,
         'Failed to save book handover',
       );
     }
@@ -1062,8 +1063,7 @@ export class BookService {
       .from('book_handovers')
       .select('*')
       .eq('book_id', bookId)
-      .or(`lender_id.eq.${userId}, book_id.eq.${bookId}`)
-      .eq('handover_status', 'pending')
+      .or(`lender_id.eq.${userId}, borrower_id.eq.${userId}, book_id.eq.${bookId}`)
       .limit(1)
       .maybeSingle();
 
