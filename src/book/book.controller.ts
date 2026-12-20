@@ -241,9 +241,7 @@ export class BookController {
         handover_status: handoverStatus,
         handover_confirmed: handoverConfirmed,
         book_handover_type: bookHandoverType,
-        handover_pin: handoverConfirmed
-          ? Math.floor(100000 + Math.random() * 2000)
-          : undefined,
+        handover_pin: Math.floor(100000 + Math.random() * 2000)
       },
       req.user.id,
       this.getAccessToken(req),

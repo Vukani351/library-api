@@ -981,6 +981,15 @@ export class BookService {
     userId: string,
     accessToken: string,
   ) {
+    if (
+      handoverDetails.book_handover_type !== 'return' &&
+      handoverDetails.book_handover_type !== 'borrow'
+    ) {
+      throw new BadRequestException(
+        "book_handover_type is required and must be 'return' or 'borrow'",
+      );
+    }
+
     const client = this.client(accessToken);
     const book = await this.getBook(client, handoverDetails.library_book_id);
 
@@ -1054,9 +1063,7 @@ export class BookService {
 
   @logBookOperation
   async getBookHandoverByBookId(
-    bookId: number,
-    userId: string,
-    accessToken: string,
+    bookId: number, userId: string, accessToken: string,
   ) {
     const client = this.client(accessToken);
     const { data: handover, error } = await client

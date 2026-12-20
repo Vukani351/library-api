@@ -136,7 +136,7 @@ export interface Database {
     Functions: { [_ in never]: never };
     Enums: {
       access_status_enum: 'pending' | 'approved' | 'rejected';
-      handover_type_enum: 'return' | 'borrow';
+      // handover_type_enum: 'return' | 'borrow';
     };
     CompositeTypes: { [_ in never]: never };
   };
