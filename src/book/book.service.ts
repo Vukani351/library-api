@@ -14,49 +14,18 @@ import {
 } from 'src/dto/CreateWishlistDto';
 import { UpdateWishlistDto } from 'src/dto/UpdateWishlistDto';
 import type {
+  BookCreateData,
   BookRow,
-  WishlistBookRow,
+  BookUpdateData,
+  HandoverStatus,
+  HandoverType,
+  WishlistBookWithBook,
   WishlistRow,
+  WishlistWithBooks,
 } from 'src/database/supabase.types';
 import type { Database } from 'src/database/supabase.types';
 import type { CreateBookInputDto } from 'src/dto/CreateBookInputDto';
 import pino from 'pino';
-
-type HandoverStatus = 'pending' | 'approved' | 'rejected';
-type HandoverType = 'return' | 'borrow';
-type WishlistBookWithBook = WishlistBookRow & { book: BookRow };
-type WishlistWithBooks = WishlistRow & {
-  wishlist_books: WishlistBookWithBook[];
-};
-type BookCreateData = {
-  title: string;
-  author: string;
-  isbn?: string | null;
-  thumbnail?: string | null;
-  description?: string | null;
-  library_id: number;
-  owner_id: string;
-  status?: string;
-  is_private?: boolean;
-  borrower_id?: string | null;
-  borrowed_at?: string | Date | null;
-  return_by_date?: string | Date | null;
-};
-export type BookUpdateData = Partial<
-  Pick<
-    BookRow,
-    | 'title'
-    | 'author'
-    | 'isbn'
-    | 'thumbnail'
-    | 'description'
-    | 'status'
-    | 'borrower_id'
-    | 'is_private'
-    | 'borrowed_at'
-    | 'return_by_date'
-  >
->;
 
 function logBookOperation(
   _target: object,
@@ -803,21 +772,6 @@ export class BookService {
       throw new ForbiddenException('Only the book owner can respond to requests');
     }
 
-    if (response === 'approved') {
-      const { error: bookError } = await client
-        .from('book')
-        .update({
-          borrower_id: request.borrower_id,
-          status: 'borrowed',
-          return_by_date: request.return_by_date,
-        })
-        .eq('id', request.book_id)
-        .eq('owner_id', ownerId);
-
-      if (bookError) {
-        this.throwDatabaseError(bookError, 'Failed to approve book borrow');
-      }
-    }
 
     const { data: updatedRequest, error } = await client
       .from('book_access')
@@ -1021,7 +975,10 @@ export class BookService {
       handover_pin: handoverDetails.handover_pin,
       book_handover_type: handoverDetails.book_handover_type,
     };
-
+/*
+* TODO:
+* confirm that this logic does not over write each time you add a new handover, because we want to record each round trip.
+*/
     const { data: existingHandover, error: existingError } = await client
       .from('book_handovers')
       .select('*')
@@ -1059,6 +1016,70 @@ export class BookService {
     }
     const handover = handoverResult.data;
     return { ...handover, library_book_id: handover.book_id };
+  }
+
+  @logBookOperation
+  async confirmBookHandover(
+    bookHandoverId: number,
+    handoverPin: number,
+    userId: string,
+    accessToken: string,
+  ) {
+    const client = this.client(accessToken);
+
+    const { data: handover, error: handoverError } = await client
+      .from('book_handovers')
+      .select('*')
+      .eq('id', bookHandoverId)
+      .maybeSingle();
+
+    if (handoverError) {
+      this.throwDatabaseError(handoverError, 'Failed to retrieve book handover');
+    }
+    if (!handover) {
+      throw new NotFoundException('Book handover not found');
+    }
+    if (handover.lender_id !== userId) {
+      throw new ForbiddenException('Only the book owner can confirm this handover');
+    }
+    if (handover.handover_pin === null || Number(handoverPin) !== handover.handover_pin) {
+      throw new BadRequestException('Invalid handover PIN');
+    }
+
+    const { data: confirmedHandover, error: confirmError } = await client
+      .from('book_handovers')
+      .update({
+        handover_confirmed: true,
+        handover_status: 'approved',
+        last_editor_id: userId,
+      })
+      .eq('id', bookHandoverId)
+      .select()
+      .single();
+
+    if (confirmError) {
+      this.throwDatabaseError(confirmError, 'Failed to confirm book handover');
+    }
+
+    if (handover.book_handover_type === 'borrow') {
+      const { error: bookError } = await client
+        .from('book')
+        .update({
+          borrower_id: handover.borrower_id,
+          status: 'borrowed',
+        })
+        .eq('id', handover.book_id)
+        .eq('owner_id', userId);
+
+      if (bookError) {
+        this.throwDatabaseError(bookError, 'Failed to update book after handover');
+      }
+    }
+
+    return {
+      ...confirmedHandover,
+      library_book_id: confirmedHandover.book_id,
+    };
   }
 
   @logBookOperation

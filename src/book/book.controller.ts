@@ -17,10 +17,7 @@ import {
   ParseIntPipe,
   UnauthorizedException,
 } from '@nestjs/common';
-import type { Request } from 'express';
-import type { User as SupabaseUser } from '@supabase/supabase-js';
 import { BookService } from './book.service';
-import type { BookUpdateData } from './book.service';
 import { SupabaseAuthGuard } from 'src/auth/supabase-auth.guard';
 import { ImageFactory } from 'src/cloudinary/image.factory';
 import { FileInterceptor } from '@nestjs/platform-express';
@@ -30,8 +27,8 @@ import {
 } from 'src/dto/CreateWishlistDto';
 import { UpdateWishlistDto } from 'src/dto/UpdateWishlistDto';
 import { CreateBookInputDto } from 'src/dto/CreateBookInputDto';
+import { AuthenticatedRequest, BookUpdateData } from 'src/database/supabase.types';
 
-type AuthenticatedRequest = Request & { user: SupabaseUser };
 
 @Controller('book')
 export class BookController {
@@ -243,6 +240,21 @@ export class BookController {
         book_handover_type: bookHandoverType,
         handover_pin: Math.floor(100000 + Math.random() * 2000)
       },
+      req.user.id,
+      this.getAccessToken(req),
+    );
+  }
+
+  @UseGuards(SupabaseAuthGuard)
+  @Post('handover/confirm')
+  async confirmBookHandover(
+    @Body('book_handovers_id') bookHandoversId: number,
+    @Body('handover_pin') handoverPin: number,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.bookService.confirmBookHandover(
+      Number(bookHandoversId),
+      handoverPin,
       req.user.id,
       this.getAccessToken(req),
     );

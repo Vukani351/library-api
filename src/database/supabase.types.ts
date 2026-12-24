@@ -1,3 +1,7 @@
+
+import type { Request } from 'express';
+import type { User as SupabaseUser } from '@supabase/supabase-js';
+
 type Table<Row, Insert extends Partial<Row> = Partial<Row>> = {
   Row: Row;
   Insert: Insert;
@@ -141,3 +145,41 @@ export interface Database {
     CompositeTypes: { [_ in never]: never };
   };
 }
+
+export type HandoverStatus = 'pending' | 'approved' | 'rejected';
+export type HandoverType = 'return' | 'borrow';
+export type WishlistBookWithBook = WishlistBookRow & { book: BookRow };
+export type WishlistWithBooks = WishlistRow & {
+  wishlist_books: WishlistBookWithBook[];
+};
+export type BookCreateData = {
+  title: string;
+  author: string;
+  isbn?: string | null;
+  thumbnail?: string | null;
+  description?: string | null;
+  library_id: number;
+  owner_id: string;
+  status?: string;
+  is_private?: boolean;
+  borrower_id?: string | null;
+  borrowed_at?: string | Date | null;
+  return_by_date?: string | Date | null;
+};
+export type BookUpdateData = Partial<
+  Pick<
+    BookRow,
+    | 'title'
+    | 'author'
+    | 'isbn'
+    | 'thumbnail'
+    | 'description'
+    | 'status'
+    | 'borrower_id'
+    | 'is_private'
+    | 'borrowed_at'
+    | 'return_by_date'
+  >
+>;
+
+export type AuthenticatedRequest = Request & { user: SupabaseUser };
